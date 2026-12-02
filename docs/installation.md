@@ -2,6 +2,8 @@
 
 Status: current user-local installer. DevCore `1.1.0` passed disposable-HOME clean-install, upgrade, checksum-failure, and rollback checks. TICK-49 installed the published executable through this installer after fresh-download verification.
 
+The 1.3.0 release candidate retains the checksum-verified single executable. Its opt-in verification command has additional runtime requirements documented in [parallel verification](parallel-verification.md).
+
 ## Requirements
 
 Use Bash, GNU `date` with nanosecond formatting, `flock`, `stat`, `sha256sum`, `awk`, `install`, `mktemp`, `mv`, and a non-root user account. Install and update use the same checksum-verifying script.
