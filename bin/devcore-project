@@ -2754,7 +2754,7 @@ def check_cancelled():
 
 
 @contextmanager
-def lock(path, wait=30, interruptible=True):
+def lock(path, wait=30):
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         info = os.fstat(fd)
@@ -2766,8 +2766,7 @@ def lock(path, wait=30, interruptible=True):
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
-                if interruptible:
-                    check_cancelled()
+                check_cancelled()
                 require(time.monotonic() < deadline, "timed out acquiring verification lock")
                 time.sleep(0.05)
         yield
@@ -3177,8 +3176,7 @@ def reconcile(state, own, deadline=None):
     return active
 
 
-def admit(state, run, row, preferred, wait):
-    deadline = time.monotonic() + wait
+def admit(state, run, row, preferred, deadline):
     while True:
         check_cancelled()
         with lock(state / "admission.lock", wait=max(0, deadline - time.monotonic())):
@@ -3501,10 +3499,12 @@ def main(argv):
     terminal = "failed"
     exit_code = 1
     try:
-        with lock(state / "admission.lock"):
+        admission_deadline = time.monotonic() + args.wait
+        with lock(state / "admission.lock", wait=args.wait):
+            check_cancelled()
             row["queued"] = time.monotonic_ns()
             row_state(run, row, "waiting")
-        admit(state, run, row, args.workers, args.wait)
+        admit(state, run, row, args.workers, admission_deadline)
         history, units, durations = execute(state, run, row, source, args)
         check_cancelled()
         terminal, exit_code = "completed", 0

@@ -113,3 +113,24 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(api["headroom"]({**baseline, "available": 7 * gib}), 2)
         self.assertEqual(api["headroom"]({**baseline, "load": 11}), 0)
         self.assertEqual(api["headroom"]({**baseline, "disk_free": gib}), 0)
+
+    def test_failed_docker_start_preserves_the_exact_precreated_allocation(self):
+        from unittest.mock import Mock, patch
+
+        api = engine()
+        generation = "a" * 32
+        identity = "b" * 64
+        allocation = {"port": 55434, "name": "fixture", "identity": "c" * 32, "id": None}
+        row = {"generation": generation, "allocations": [allocation]}
+        settings = {"marker": "fixture", "role": "fixture_test", "database": "fixture_test"}
+        docker = Mock(side_effect=[identity, ValueError("docker startup failed")])
+        info = {"Id": identity, "Config": {"Labels": {api["LABEL"]: generation}}}
+        with (TemporaryDirectory() as root,
+              patch.dict(api, {"command": docker, "container_info": lambda *args: info}),
+              self.assertRaisesRegex(ValueError, "docker startup failed")):
+            try:
+                api["create_database"](row, allocation, settings, Path(root), {}, lambda: None)
+            finally:
+                recorded = api["read"](Path(root) / "state.json")
+                self.assertEqual(recorded["allocations"][0]["id"], identity)
+                self.assertEqual(docker.call_count, 2)
