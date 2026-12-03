@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.0, unreleased
+
+- Add opt-in native BEAM verification with a versioned project adapter, conservative
+  cross-worktree admission, and execution-owned PostgreSQL.
+- Add private build inputs, adaptive scheduling, exact execution evidence and
+  recovery. The existing single-executable install and rollback format is retained.
+
 ## 1.2.1, unreleased
 
 - Wait up to 30 seconds for the exact pre-mutation lock-contention outcome when

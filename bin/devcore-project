@@ -3,7 +3,7 @@ set -euo pipefail
 set +x
 umask 077
 
-VERSION="1.2.1"
+VERSION="1.3.0"
 PROGRAM="devcore-project"
 
 CENTRAL_DIR="${DEVCORE_CONFIG_DIR:-$HOME/.config/dev-core}"
@@ -23,7 +23,7 @@ die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
 usage() {
   cat <<'USAGE'
-devcore-project v1.2.1
+devcore-project v1.3.0
 
 Reusable local-project bootstrap for the shared dev-core workstation stack.
 
@@ -46,6 +46,9 @@ Commands:
 
   slots manifest|enable|disable|status|acquire|run|release|retain|recover|verify
       Opt-in managed NewYou slots. See slots --help and docs/managed-slots.md.
+
+  verify --adapter PATH [options] | verify --recover
+      Opt-in isolated local verification. See verify --help.
 
   plan
       Show the non-secret resolved project contract and readiness checks.
@@ -2651,6 +2654,1063 @@ if __name__ == "__main__":
 DEVCORE_SLOTS_PYTHON
 }
 
+verify_main() {
+  exec python3 - "$@" <<'DEVCORE_VERIFY_PYTHON'
+# DEVCORE_VERIFY_PYTHON_BEGIN
+"""Opt-in Linux verification engine. The adapter owns every application verdict."""
+
+import argparse
+from contextlib import contextmanager
+import ctypes
+import errno
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import pwd
+import re
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import tempfile
+import sys
+import threading
+import time
+import uuid
+
+PORTS = range(55434, 55438)
+DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
+IMAGE = "postgres:18.6-alpine"
+PROTOCOL = 1
+TOKEN = "DEVCORE_VERIFY_GENERATION"
+LABEL = "io.devcore.verify.generation"
+ALLOCATION_LABEL = "io.devcore.verify.allocation"
+GIB = 1024 ** 3
+BOOT = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+CANCELLED = False
+EXECUTION_CHECK = None
+
+
+class ExecutionLimit(Exception):
+    pass
+
+
+def checkpoint():
+    if EXECUTION_CHECK is not None:
+        EXECUTION_CHECK()
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def checked_path(value):
+    require(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_./-]+", value)
+            and all(part not in ("", ".", "..", ".git") for part in value.split("/")),
+            "invalid project adapter path")
+    return value
+
+
+def private(path):
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+            and info.st_mode & 0o077 == 0 and path.resolve() == path, "unsafe verification state directory")
+    return path
+
+
+def save(path, value):
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as pending:
+        temporary = Path(pending.name)
+        try:
+            json.dump(value, pending, sort_keys=True)
+            pending.write("\n")
+            pending.flush()
+            os.fsync(pending.fileno())
+            temporary.replace(path)
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def read(path):
+    def unique(pairs):
+        obj = dict(pairs)
+        require(len(obj) == len(pairs), "duplicate JSON field")
+        return obj
+    return json.loads(path.read_text(), object_pairs_hook=unique)
+
+
+def cancelled(_signum, _frame):
+    global CANCELLED
+    CANCELLED = True
+
+
+def check_cancelled():
+    if CANCELLED:
+        raise KeyboardInterrupt
+
+
+@contextmanager
+def lock(path, wait=30):
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and info.st_nlink == 1 and info.st_mode & 0o077 == 0, "unsafe verification lock")
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                check_cancelled()
+                checkpoint()
+                require(time.monotonic() < deadline, "timed out acquiring verification lock")
+                time.sleep(0.05)
+        yield
+    finally:
+        os.close(fd)
+
+
+def process_identity(pid):
+    try:
+        path = Path(f"/proc/{pid}")
+        if path.stat().st_uid != os.getuid():
+            return None
+        fields = (path / "stat").read_text().rsplit(")", 1)[1].split()
+        return [BOOT, pid, fields[19]] if fields[0] != "Z" else None
+    except (FileNotFoundError, ProcessLookupError, PermissionError):
+        return None
+
+
+def owner_alive(row):
+    boot, pid, _birth = row["owner"]
+    return boot == BOOT and process_identity(pid) == row["owner"]
+
+
+def tagged_processes(generation):
+    marker = f"{TOKEN}={generation}".encode()
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdecimal():
+            continue
+        pid = int(entry.name)
+        identity = process_identity(pid)
+        if identity is None:
+            continue
+        try:
+            if marker in (entry / "environ").read_bytes().split(b"\0") and process_identity(pid) == identity:
+                yield identity
+        except (FileNotFoundError, ProcessLookupError, PermissionError, OSError) as error:
+            if error.errno not in (errno.ENOENT, errno.ESRCH, errno.EACCES, errno.EPERM, errno.EIO):
+                raise
+
+
+def adopted_processes():
+    # Every remaining direct child belongs to this invocation after its Popen
+    # handles are joined. Reap zombies and keep identities for living adoptees.
+    for value in Path("/proc/thread-self/children").read_text().split():
+        pid = int(value)
+        try:
+            if os.waitpid(pid, os.WNOHANG)[0] == 0:
+                identity = process_identity(pid)
+                if identity:
+                    yield identity
+        except ChildProcessError:
+            pass
+
+
+def stop_owned(identity, signum):
+    _boot, pid, _birth = identity
+    try:
+        fd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return
+    try:
+        if process_identity(pid) == identity:
+            signal.pidfd_send_signal(fd, signum)
+    except ProcessLookupError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def docker_create(pid):
+    try:
+        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        return Path(os.fsdecode(argv[0])).name == "docker" and b"create" in argv
+    except (FileNotFoundError, ProcessLookupError, PermissionError):
+        return False
+
+
+def drain(generation, include_adopted=False, deadline=None):
+    for signum in (signal.SIGTERM, signal.SIGKILL):
+        until = min(time.monotonic() + 3, deadline or float("inf"))
+        while True:
+            processes = list(tagged_processes(generation))
+            if include_adopted:
+                processes.extend(adopted_processes())
+            if not processes:
+                return True
+            for identity in processes:
+                stop_owned(identity, signum)
+            if time.monotonic() >= until:
+                break
+            time.sleep(0.05)
+    return not list(tagged_processes(generation)) and not (include_adopted and list(adopted_processes()))
+
+
+def command(argv, *, cwd=None, env=None, data=None, timeout=20, allow_failure=False, on_not_started=None):
+    # Diagnostics expose a stage, never SQL, environment values or Docker stderr.
+    try:
+        checkpoint()
+    except BaseException:
+        if on_not_started is not None:
+            on_not_started()
+        raise
+    deadline = time.monotonic() + timeout
+    try:
+        process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    except OSError:
+        # Popen reports failed exec before returning a process handle.
+        if on_not_started is not None:
+            on_not_started()
+        raise
+    with process as child:
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(argv[0], timeout)
+                try:
+                    stdout, _ = child.communicate(input=data, timeout=min(0.2, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    data = None  # communicate retains pending input after a timeout.
+                    checkpoint()
+        except BaseException:
+            child.kill()
+            child.wait()
+            raise
+    checkpoint()
+    if allow_failure and child.returncode != 0:
+        return None
+    require(child.returncode == 0, f"{argv[0]} command failed (exit {child.returncode})")
+    return stdout.strip()
+
+
+def child_environment(generation, schedulers, work):
+    allowed = ("HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "TERM", "MISE_DATA_DIR",
+               "MISE_CONFIG_DIR", "MISE_CACHE_DIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME")
+    env = {key: os.environ[key] for key in allowed if key in os.environ}
+    scratch = work / "tmp"
+    scratch.mkdir(exist_ok=True)
+    return {**env, TOKEN: generation, "TMPDIR": str(scratch),
+            "ERL_FLAGS": f"+S {schedulers}:{schedulers}", "MIX_ENV": "test"}
+
+
+def candidate(root):
+    dirty = command(("git", "status", "--porcelain=v1", "--untracked-files=all"), cwd=root)
+    require(not dirty, "verification requires a clean committed checkout")
+    head, tree = command(("git", "rev-parse", "HEAD", "HEAD^{tree}"), cwd=root).splitlines()
+    return {"head": head, "tree": tree}
+
+
+def checkout(root, destination, source, env):
+    command(("git", "clone", "--quiet", "--shared", "--no-checkout", str(root), str(destination)),
+            env=env, timeout=90)
+    command(("git", "-c", "core.hooksPath=/dev/null", "checkout", "--quiet", "--detach", source["head"]),
+            cwd=destination, env=env, timeout=90)
+    require(candidate(destination) == source, "private checkout differs from candidate")
+
+
+def sample(root):
+    memory = {}
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        key, _, value = line.partition(":")
+        if key in ("MemAvailable", "SwapTotal", "SwapFree"):
+            memory[key] = int(value.split()[0]) * 1024
+    swap = dict(line.split() for line in Path("/proc/vmstat").read_text().splitlines())
+    cpu = [int(value) for value in Path("/proc/stat").read_text().splitlines()[0].split()[1:9]]
+    affinity = len(os.sched_getaffinity(0))
+    load = os.getloadavg()[0]
+    memory_limit = Path("/sys/fs/cgroup/memory.max")
+    if memory_limit.is_file() and memory_limit.read_text().strip() != "max":
+        available = int(memory_limit.read_text()) - int(memory_limit.with_name("memory.current").read_text())
+        memory["MemAvailable"] = min(memory["MemAvailable"], available)
+    cpu_limit = Path("/sys/fs/cgroup/cpu.max")
+    if cpu_limit.is_file():
+        quota, period = cpu_limit.read_text().split()
+        if quota != "max":
+            affinity = min(affinity, max(1, int(quota) // int(period)))
+    return {"available": memory["MemAvailable"], "swap_used": memory["SwapTotal"] - memory["SwapFree"],
+            "swap_out": int(swap["pswpout"]) * os.sysconf("SC_PAGE_SIZE"), "load": load,
+            "cpus": affinity, "cpu": cpu, "disk_free": shutil.disk_usage(root).free,
+            "iowait_ticks": cpu[4],
+            "io": {name: Path(f"/proc/pressure/{name}").read_text().splitlines()
+                   for name in ("io", "memory") if Path(f"/proc/pressure/{name}").is_file()}}
+
+
+def available_ports(reserved):
+    available = []
+    for port in PORTS:
+        if port in reserved:
+            continue
+        with socket.socket() as probe:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                probe.bind(("127.0.0.1", port))
+                probe.listen(1)
+            except OSError as error:
+                if error.errno != errno.EADDRINUSE:
+                    raise
+            else:
+                available.append(port)
+    return available
+
+
+def worker_count(preferred, ports, capacity, headroom):
+    return next((size for size in (4, 2, 1) if size <= min(preferred, ports, capacity, headroom)), 0)
+
+
+def headroom(metrics):
+    # Reserve memory and CPU for PostgreSQL, supervising processes, browsers
+    # and foreground work. Admission uses actual headroom as well as the cap.
+    memory_workers = (metrics["available"] - 3 * GIB) // (2 * GIB)
+    cpu_workers = int(metrics["cpus"] - max(2, metrics["load"])) // 2
+    return max(0, min(memory_workers, cpu_workers)) if metrics["disk_free"] >= 5 * GIB else 0
+
+
+def allocate(weights, count):
+    require(len(weights) >= count and count > 0, "not enough independent test units")
+    shards = [[] for _ in range(count)]
+    loads = [0] * count
+    for unit in sorted(weights, key=lambda key: (-weights[key], key)):
+        index = min(range(count), key=lambda n: (loads[n], n))
+        shards[index].append(unit)
+        loads[index] += weights[unit]
+    return [sorted(shard) for shard in shards]
+
+
+def cache_manifest(root, paths):
+    rows = {}
+    for name in paths:
+        path = root / name
+        require(path.is_dir() and not path.is_symlink(), "missing cache root")
+        for directory, subdirectories, files in os.walk(path, followlinks=False):
+            for child in sorted(subdirectories + files):
+                checkpoint()
+                entry = Path(directory) / child
+                key = str(entry.relative_to(root))
+                mode = entry.lstat().st_mode
+                if stat.S_ISLNK(mode):
+                    target = os.readlink(entry)
+                    require(not Path(target).is_absolute() and
+                            any(entry.resolve().is_relative_to(root / base) for base in paths),
+                            "unsafe cache symlink")
+                    rows[key] = ["link", target]
+                elif stat.S_ISREG(mode):
+                    checksum = hashlib.sha256()
+                    with entry.open("rb") as handle:
+                        for block in iter(lambda: handle.read(1024 * 1024), b""):
+                            checkpoint()
+                            checksum.update(block)
+                    rows[key] = [stat.S_IMODE(mode), checksum.hexdigest()]
+                elif stat.S_ISDIR(mode):
+                    rows[key] = ["directory", stat.S_IMODE(mode)]
+                else:
+                    raise ValueError("unsafe cache member")
+    return rows
+
+
+def weights_and_history(path, units):
+    try:
+        history = read(path)
+    except (OSError, ValueError):
+        history = {}
+    rows = {}
+    for unit, blob in units.items():
+        row = history.get(unit, {}) if isinstance(history, dict) else {}
+        if not isinstance(row, dict) or row.get("blob") != blob:
+            continue
+        samples = row.get("samples", [])
+        if isinstance(samples, list) and 0 < len(samples) <= 5 and all(
+                type(sample) is int and 0 < sample <= 3_600_000_000 for sample in samples):
+            rows[unit] = row
+    ordered = sorted(sorted(row["samples"])[len(row["samples"]) // 2] for row in rows.values())
+    fallback = max(5_000_000, ordered[(len(ordered) - 1) * 3 // 4]) if ordered else 5_000_000
+    weights = {unit: sorted(rows[unit]["samples"])[len(rows[unit]["samples"]) // 2]
+               if unit in rows else fallback for unit in units}
+    return weights, rows
+
+
+def publish_history(path, units, durations, validate=None):
+    require(isinstance(durations, dict) and units.keys() == durations.keys() and
+            all(type(value) is int and 0 < value <= 3_600_000_000 for value in durations.values()),
+            "adapter did not supply complete validated timing")
+    with lock(path.with_suffix(".lock")):
+        _, history = weights_and_history(path, units)
+        for unit, value in durations.items():
+            prior = history.get(unit, {}).get("samples", [])
+            history[unit] = {"blob": units[unit], "samples": [*prior, value][-5:]}
+        if validate is None:
+            save(path, history)
+            return
+        previous = read(path) if path.exists() else None
+        validate()
+        save(path, history)
+        try:
+            validate()
+        except BaseException:
+            # Restore the previous registry for any failed final validation.
+            if previous is None:
+                path.unlink()
+            else:
+                save(path, previous)
+            raise
+
+
+def docker_inventory(selector, env, timeout):
+    identifiers = command((*DOCKER, "container", "ls", "-aq", "--no-trunc", "--filter", selector),
+                          env=env, timeout=timeout).splitlines()
+    require(all(re.fullmatch(r"[0-9a-f]{64}", item) for item in identifiers),
+            "invalid Docker inventory")
+    if not identifiers:
+        return []
+    rows = json.loads(command((*DOCKER, "container", "inspect", *identifiers), env=env, timeout=timeout))
+    require({info["Id"] for info in rows} == set(identifiers) and len(rows) == len(identifiers),
+            "Docker inventory changed during lookup")
+    return rows
+
+
+def container_info(identifier, env, timeout=20):
+    rows = docker_inventory(f"id={identifier}", env, timeout)
+    require(not rows or (len(rows) == 1 and rows[0]["Id"] == identifier),
+            "unexpected Docker allocation identity")
+    return rows[0] if rows else None
+
+
+def owned_containers(allocation, env, timeout):
+    return docker_inventory(f"label={ALLOCATION_LABEL}={allocation['identity']}", env, timeout)
+
+
+def database_marker(container, env, role, name, marker):
+    query = ("SELECT shobj_description(d.oid, 'pg_database') || ':' || r.rolname || ':' || "
+             "(r.rolcanlogin AND NOT (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR "
+             "r.rolreplication OR r.rolbypassrls)) FROM pg_database d JOIN pg_roles r ON r.oid=d.datdba "
+             f"WHERE d.datname='{name}'")
+    actual = command((*DOCKER, "exec", "-i", "--user", "postgres", container, "psql", "-XAt",
+                      "-v", "ON_ERROR_STOP=1", "-d", "postgres"), env=env, data=query)
+    require(actual == f"{marker}:{role}:true", "disposable PostgreSQL marker or role mismatch")
+
+
+def create_database(row, allocation, settings, run, env, observe):
+    marker = settings["marker"] + ":" + allocation["identity"]
+    role, name = settings["role"], settings["database"]
+    admin = run / (allocation["name"] + ".admin")
+    admin.write_text(uuid.uuid4().hex + uuid.uuid4().hex + "\n")
+    password = uuid.uuid4().hex + uuid.uuid4().hex
+    checkpoint()
+    allocation["creation"] = "uncertain"
+    save(run / "state.json", row)
+
+    def not_started():
+        allocation["creation"] = "not-submitted"
+        save(run / "state.json", row)
+
+    container = command((*DOCKER, "create", "--pull", "never", "--name", allocation["name"],
+                         "--label", f"{LABEL}={row['generation']}",
+                         "--label", f"{ALLOCATION_LABEL}={allocation['identity']}", "--publish",
+                         f"127.0.0.1:{allocation['port']}:5432", "--tmpfs", "/var/lib/postgresql",
+                         "--mount", f"type=bind,src={admin},dst=/run/admin-password,readonly",
+                         "--env", "POSTGRES_PASSWORD_FILE=/run/admin-password", IMAGE), env=env,
+                        on_not_started=not_started)
+    require(re.fullmatch(r"[0-9a-f]{64}", container), "Docker did not return an exact container ID")
+    allocation["id"] = container
+    save(run / "state.json", row)
+    info = container_info(container, env)
+    verify_ownership(info, row["generation"], allocation)
+    allocation["creation"] = "verified"
+    save(run / "state.json", row)
+    command((*DOCKER, "start", container), env=env, timeout=30)
+    require(command((*DOCKER, "port", container, "5432/tcp"), env=env) ==
+            f"127.0.0.1:{allocation['port']}", "Docker bound an unexpected endpoint")
+    for _ in range(60):
+        observe()
+        ready = command((*DOCKER, "exec", container, "pg_isready", "-h", "127.0.0.1", "-q"),
+                        env=env, timeout=5, allow_failure=True)
+        if ready is not None:
+            break
+        time.sleep(0.25)
+    else:
+        raise ValueError("disposable PostgreSQL did not become ready")
+    sql = (f"CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION "
+           f"NOBYPASSRLS PASSWORD '{password}';\nCREATE DATABASE {name} OWNER {role};\n"
+           f"COMMENT ON DATABASE {name} IS '{marker}';\n")
+    command((*DOCKER, "exec", "-i", "--user", "postgres", container, "psql", "-Xq",
+             "-v", "ON_ERROR_STOP=1", "-d", "postgres"), env=env, data=sql)
+    version = command((*DOCKER, "exec", "--user", "postgres", container, "psql", "-XAt",
+                       "-d", "postgres", "-c", "SHOW server_version_num"), env=env)
+    require(version == "180006", "unexpected disposable PostgreSQL version")
+    database_marker(container, env, role, name, marker)
+    return {"DEVCORE_VERIFY_DB_HOST": "127.0.0.1", "DEVCORE_VERIFY_DB_PORT": str(allocation["port"]),
+            "DEVCORE_VERIFY_DB_ROLE": role, "DEVCORE_VERIFY_DB_NAME": name,
+            "DEVCORE_VERIFY_DB_PASSWORD": password, "DEVCORE_VERIFY_DB_ID": allocation["identity"]}
+
+
+def verify_ownership(info, generation, allocation):
+    labels = (info["Config"]["Labels"] or {}) if info else {}
+    require(labels.get(LABEL) == generation and
+            (allocation.get("creation") is None or labels.get(ALLOCATION_LABEL) == allocation["identity"]),
+            "refused to clean a container with different ownership")
+
+
+def cleanup(row, run, deadline=None):
+    generation = row["generation"]
+    own = row["owner"] == process_identity(os.getpid())
+    if row["owner"][0] == BOOT:
+        # A dead coordinator may have submitted Docker create before recording
+        # its ID. Let that exact client resolve before looking for its name.
+        if not own and any(allocation["id"] is None for allocation in row["allocations"]):
+            until = min(time.monotonic() + 15, deadline or float("inf"))
+            while any(docker_create(identity[1]) for identity in tagged_processes(generation)):
+                if time.monotonic() >= until:
+                    return False
+                time.sleep(0.05)
+        if not drain(generation, include_adopted=own, deadline=deadline):
+            return False
+    env = {**os.environ}
+    def remaining():
+        if deadline is None:
+            return 20
+        timeout = min(20, deadline - time.monotonic()) / 2
+        require(timeout > 0, "recovery deadline reached")
+        return timeout
+    unresolved = False
+    for allocation in row["allocations"]:
+        creation = allocation.get("creation")
+        if creation in ("not-submitted", "absent"):
+            (run / (allocation["name"] + ".admin")).unlink(missing_ok=True)
+            continue
+        identifier = allocation["id"]
+        if identifier is not None:
+            info = container_info(identifier, env, remaining())
+        else:
+            # A missing name or label is only a snapshot, never proof that
+            # a create request lost by the client cannot commit later.
+            matches = owned_containers(allocation, env, remaining())
+            require(len(matches) <= 1, "multiple containers claim one allocation")
+            if not matches:
+                unresolved = True
+                continue
+            info = matches[0]
+        if info is not None:
+            verify_ownership(info, generation, allocation)
+            identifier = info["Id"]
+            allocation["id"] = identifier
+            # Persist the exact ID before attempting removal so recovery
+            # can prove absence if interrupted after Docker removes it.
+            save(run / "state.json", row)
+            command((*DOCKER, "rm", "-fv", identifier), env=env, timeout=remaining())
+            require(container_info(identifier, env, remaining()) is None, "owned container still exists")
+        if creation is not None:
+            require(not owned_containers(allocation, env, remaining()), "allocation label still present")
+        (run / (allocation["name"] + ".admin")).unlink(missing_ok=True)
+        allocation["creation"] = "absent"
+        save(run / "state.json", row)
+    if unresolved:
+        return False
+    temporary = run / "work"
+    if temporary.exists():
+        shutil.rmtree(temporary)
+    return True
+
+
+def row_state(path, row, state):
+    row["state"] = state
+    row.setdefault("transitions", []).append([state, time.time()])
+    save(path / "state.json", row)
+
+
+def read_run(path):
+    private(path)
+    metadata = path / "state.json"
+    info = metadata.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+            and info.st_mode & 0o077 == 0, "unsafe verification run metadata")
+    row = read(metadata)
+    generation = row["generation"]
+    require(re.fullmatch(r"[0-9a-f]{32}", generation) and path.name == f"run-{generation}",
+            "invalid verification run identity")
+    ports = set()
+    for allocation in row["allocations"]:
+        port = allocation["port"]
+        require(type(port) is int and port in PORTS and port not in ports
+                and allocation["name"] == f"dc-verify-{generation}-{port}"
+                and re.fullmatch(r"[0-9a-f]{32}", allocation["identity"])
+                and (allocation["id"] is None or re.fullmatch(r"[0-9a-f]{64}", allocation["id"])),
+                "invalid registered disposable allocation")
+        ports.add(port)
+    return row
+
+
+def confirm_drained_absent(state, target):
+    match = re.fullmatch(r"([0-9a-f]{32}):(5543[4-7])", target)
+    require(match is not None, "expected GENERATION:PORT")
+    generation, port_text = match.groups()
+    port = int(port_text)
+    run = state / f"run-{generation}"
+    require(run.is_dir(), "verification run does not exist")
+    row = read_run(run)
+    require(row["cleanup"] == "quarantined" and not owner_alive(row)
+            and not list(tagged_processes(generation)), "allocation is not an abandoned quarantine")
+    allocation = next((item for item in row["allocations"] if item["port"] == port), None)
+    require(allocation is not None and allocation["id"] is None
+            and allocation.get("creation") in (None, "uncertain"), "allocation is not an unresolved create")
+    env = dict(os.environ)
+    require(not owned_containers(allocation, env, 20)
+            and not docker_inventory(f"label={LABEL}={generation}", env, 20)
+            and not docker_inventory(f"name=^/{allocation['name']}$", env, 20)
+            and port in available_ports(set()), "Docker inventory or loopback port still shows an allocation")
+    allocation["creation"] = "absent"
+    allocation["operator_confirmed_drained"] = time.time()
+    save(run / "state.json", row)
+
+
+def reconcile(state, own, deadline=None):
+    active = []
+    for run in sorted(state.glob("run-*")):
+        state_file = run / "state.json"
+        if not state_file.exists():
+            continue  # No allocations can be created before the first atomic state.
+        row = read_run(run)
+        if row.get("cleanup") == "clean":
+            continue
+        if run == own or owner_alive(row):
+            active.append(row)
+            continue
+        try:
+            clean = cleanup(row, run, deadline)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            clean = False
+        row["cleanup"] = "clean" if clean else "quarantined"
+        if row["state"] not in ("failed", "cancelled", "incomplete"):
+            row["failure"] = "coordinator exited before cleanup"
+        row_state(run, row, "incomplete")
+        if not clean:
+            active.append(row)
+    return active
+
+
+def admit(state, run, row, preferred, deadline):
+    while True:
+        check_cancelled()
+        with lock(state / "admission.lock", wait=max(0, deadline - time.monotonic())):
+            check_cancelled()
+            active = reconcile(state, run, min(deadline, time.monotonic() + 3))
+            waiting = [item for item in active if item["state"] == "waiting"]
+            older = min(waiting, key=lambda item: (item["queued"], item["generation"]))
+            reserved = [item["port"] for lease in active for item in lease["allocations"]]
+            overlap = any(item["checkout"] == row["checkout"] and item["allocations"] for item in active)
+            metrics = sample(state)
+            ports = available_ports(reserved)
+            workers = worker_count(preferred, len(ports), 4 - len(reserved), headroom(metrics))
+            if older["generation"] == row["generation"] and workers and not overlap:
+                row["allocations"] = [{"port": port, "identity": uuid.uuid4().hex, "id": None,
+                                       "creation": "not-submitted", "name": f"dc-verify-{row['generation']}-{port}"}
+                                      for port in ports[:workers]]
+                row["admission"] = metrics
+                row_state(run, row, "admitted")
+                return
+        require(time.monotonic() < deadline, "resource admission timed out")
+        time.sleep(0.25)
+
+
+def adapter_description(value):
+    require(isinstance(value, dict) and value.get("protocol") == PROTOCOL
+            and type(value["protocol"]) is int, "incompatible verification adapter")
+    require(isinstance(value.get("cache_paths"), list) and isinstance(value.get("cache_inputs"), list),
+            "invalid adapter cache declaration")
+    roots = [checked_path(path) for path in value["cache_paths"]]
+    require(len(roots) == len(set(roots)) and all("/" not in path and not path.startswith(".") for path in roots)
+            and "tmp" not in roots, "cache roots must be distinct private top-level directories")
+    for path in value["cache_inputs"]:
+        checked_path(path)
+    for key in ("role", "database"):
+        require(isinstance(value.get(key), str) and re.fullmatch(r"[a-z][a-z0-9_]{0,62}", value[key])
+                and value[key] not in ("postgres", "template0", "template1") and
+                not value[key].startswith("pg_"), "invalid disposable database identity")
+    require(isinstance(value.get("marker"), str) and re.fullmatch(r"[a-z][a-z0-9-]{0,63}", value["marker"]),
+            "invalid database marker prefix")
+    return value
+
+
+def inventory(value):
+    require(isinstance(value, dict) and value and all(
+        checked_path(key) and isinstance(blob, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", blob)
+        for key, blob in value.items()), "invalid test-unit inventory")
+    return value
+
+
+def capture(pipe, path, secret, failures):
+    try:
+        with pipe, path.open("xb") as output:
+            for line in pipe:
+                output.write(line.replace(secret, b"[redacted]") if secret else line)
+    except OSError as error:
+        failures.append(error)
+
+
+def run_phase(specs, observe):
+    children = []
+    try:
+        for phase, work, adapter, request, env, evidence in specs:
+            check_cancelled()
+            evidence.mkdir()
+            request_file = evidence / "request.json"
+            save(request_file, request)
+            with request_file.open("rb") as incoming:
+                child = subprocess.Popen(("mise", "exec", "--", f"./{adapter}", phase), cwd=work,
+                                         env=env, stdin=incoming, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE, start_new_session=True)
+            failures = []
+            secret = env.get("DEVCORE_VERIFY_DB_PASSWORD", "").encode()
+            workers = [threading.Thread(target=capture, args=(pipe, evidence / name, secret, failures),
+                                        daemon=True)
+                       for pipe, name in ((child.stdout, "output.json"), (child.stderr, "diagnostic.log"))]
+            for worker in workers:
+                worker.start()
+            children.append((phase, child, workers, failures, evidence))
+        pending = children[:]
+        while pending:
+            check_cancelled()
+            observe()
+            for entry in pending[:]:
+                phase, child, workers, failures, evidence = entry
+                status = child.poll()
+                if status is not None:
+                    require(status == 0, f"{phase} adapter exited {status}; see {evidence.name}")
+                    for worker in workers:
+                        worker.join(timeout=2)
+                    require(not failures and not any(worker.is_alive() for worker in workers),
+                            f"{phase} adapter left open output or output could not be saved")
+                    pending.remove(entry)
+            if pending:
+                time.sleep(0.1)
+    finally:
+        for _phase, child, _workers, _failures, _evidence in children:
+            if child.poll() is None:
+                identity = process_identity(child.pid)
+                if identity is not None:
+                    stop_owned(identity, signal.SIGTERM)
+        for _phase, child, workers, _failures, _evidence in children:
+            try:
+                child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                identity = process_identity(child.pid)
+                if identity is not None:
+                    stop_owned(identity, signal.SIGKILL)
+                child.wait(timeout=3)
+            for worker in workers:
+                worker.join(timeout=0.2)
+    result = [read(evidence / "output.json") for _phase, _child, _workers, _failures, evidence in children]
+    require(all(isinstance(value, dict) and type(value.get("protocol")) is int
+                and value["protocol"] == PROTOCOL for value in result), "incompatible verification adapter response")
+    return result
+
+
+def verify_shard(response, generation, source, number, allocation, units):
+    expected = {"generation": generation, "source": source, "shard": number,
+                "allocation": allocation, "units": units, "status": "executed"}
+    require(all(response.get(key) == value and type(response.get(key)) is type(value)
+                for key, value in expected.items()), f"shard {number} returned missing, stale or mismatched evidence")
+
+
+def cache_signature(work, adapter, settings, env):
+    inputs = sorted(set(settings["cache_inputs"] + [adapter, ".tool-versions", "mise.toml",
+                                                   ".mise.toml", "mix.lock", "mix.exs", "config"]))
+    tracked = command(("git", "ls-tree", "-r", "HEAD", "--", *inputs), cwd=work, env=env)
+    runtime = command(("mise", "exec", "--", "elixir", "--version"), cwd=work,
+                      env={**env, "ERL_FLAGS": "+S 1:1"})
+    compiler = command(("cc", "--version"), cwd=work, env=env).splitlines()[0]
+    require(tracked and runtime, "could not establish build inputs")
+    return digest([PROTOCOL, platform.system(), platform.machine(), platform.release(), compiler, runtime,
+                   tracked, settings, IMAGE])
+
+
+def prepare_cache(state, work, key, paths, prepare, cold, env):
+    target = state / key
+    with lock(state / (key + ".lock"), wait=120):
+        check_cancelled()
+        if not cold and target.is_dir():
+            try:
+                require(cache_manifest(target, paths) == read(target / "manifest.json"),
+                        "cached build inputs changed")
+            except (OSError, ValueError, RuntimeError):
+                target.rename(state / (key + ".invalid-" + uuid.uuid4().hex))
+            else:
+                copy_cache(target, work, paths, env=env)
+                return "hit"
+        require(prepare().get("status") == "prepared", "adapter did not prepare cache")
+        pending = Path(tempfile.mkdtemp(prefix=".pending-", dir=state))
+        try:
+            copy_cache(work, pending, paths, env=env)
+            save(pending / "manifest.json", cache_manifest(pending, paths))
+            if not target.exists():
+                pending.rename(target)
+        finally:
+            if pending.exists():
+                shutil.rmtree(pending)
+    return "cold" if cold else "miss"
+
+
+def copy_cache(source, target, paths, *, env):
+    if paths:
+        command(("cp", "-a", "--reflink=auto", *(str(source / path) for path in paths), str(target)),
+                env=env, timeout=180)
+
+
+def execution_guard(state, generation, timeout):
+    baseline = sample(state)
+    samples = []
+    next_sample = 0
+    deadline = time.monotonic() + timeout
+
+    def observe(force=False):
+        nonlocal next_sample
+        check_cancelled()
+        instant = time.monotonic()
+        if instant >= deadline:
+            raise ExecutionLimit("verification execution timed out")
+        if not force and instant < next_sample:
+            return
+        measured = sample(state)
+        measured["at"] = time.time()
+        owned = list(tagged_processes(generation))
+        measured["owned_processes"] = len(owned)
+        measured["owned_rss_bytes"] = 0
+        for _boot, pid, _birth in owned:
+            try:
+                resident = Path(f"/proc/{pid}/statm").read_text().split()[1]
+                measured["owned_rss_bytes"] += int(resident) * os.sysconf("SC_PAGE_SIZE")
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+        samples.append(measured)
+        next_sample = instant + 1
+        if measured["available"] < 2 * GIB or measured["swap_out"] - baseline["swap_out"] >= GIB:
+            raise ExecutionLimit("workstation memory or swap threshold exceeded")
+
+    return observe, {"baseline": baseline, "samples": samples}
+
+
+def execute(state, run, row, source, args, observe):
+    generation = row["generation"]
+    evidence = private(run / "evidence")
+    workspace = private(run / "work")
+    control = workspace / "control"
+    count = len(row["allocations"])
+    schedulers = min(4, max(1, (row["admission"]["cpus"] - 2) // count))
+    row["schedulers"] = schedulers
+    row_state(run, row, "preparing")
+    def spec(phase, work, name, request, env):
+        return phase, work, args.adapter, {**binding, **request}, env, evidence / name
+
+    binding = {"protocol": PROTOCOL, "generation": generation, "source": source, "seed": args.seed,
+               "deep": args.deep, "evidence": str(evidence)}
+    env = child_environment(generation, schedulers, workspace)
+    checkout(Path(row["checkout"]), control, source, env)
+    env = child_environment(generation, schedulers, control)
+
+    def phase(name, request=None, database=None):
+        return run_phase([spec(name, control, name, request or {}, {**env, **(database or {})})], observe)[0]
+
+    settings = adapter_description(phase("describe"))
+    paths = settings["cache_paths"]
+    for path in paths:
+        require(not (control / path).exists() and not (control / path).is_symlink(),
+                "cache root overlays tracked or existing project state")
+    key = cache_signature(control, args.adapter, settings, env)
+    row["cache"] = prepare_cache(private(state / "cache"), control, key, paths,
+                                 lambda: phase("prepare"), args.cold, env)
+    inputs = private(workspace / "inputs")
+    copy_cache(control, inputs, paths, env=env)
+    databases = []
+    for allocation in row["allocations"]:
+        observe()
+        databases.append(create_database(row, allocation, settings, run, env, observe))
+
+    discovered = phase("discover", {"allocation": row["allocations"][0]["identity"]}, databases[0])
+    units = inventory(discovered.get("units"))
+    require(len(units) >= count, "adapter has fewer independent units than admitted workers")
+    history_path = private(state / "timings") / f"{digest([key, schedulers])}.json"
+    weights, _ = weights_and_history(history_path, units)
+    shards = allocate(weights, count)
+    save(evidence / "plan.json", {"source": source, "shards": shards, "weights_us": weights,
+                                  "allocations": row["allocations"]})
+    require(phase("gates", {"allocation": row["allocations"][0]["identity"]},
+                  databases[0]).get("status") == "passed", "required application gates failed")
+    commands = []
+    for number, (shard, database, allocation) in enumerate(zip(shards, databases, row["allocations"]), 1):
+        observe()
+        work = workspace / f"worker-{number}"
+        checkout(Path(row["checkout"]), work, source, env)
+        copy_cache(inputs, work, paths, env=env)
+        worker_env = child_environment(generation, schedulers, work)
+        commands.append(spec("shard", work, f"shard-{number}",
+                             {"shard": number, "allocation": allocation["identity"], "units": shard},
+                             {**worker_env, **database}))
+    row_state(run, row, "running")
+    results = run_phase(commands, observe)
+    for number, (result, shard, allocation) in enumerate(zip(results, shards, row["allocations"]), 1):
+        verify_shard(result, generation, source, number, allocation["identity"], shard)
+    require(not list(tagged_processes(generation)) and not list(adopted_processes()),
+            "an adapter left an owned process after exit")
+    row_state(run, row, "verifying")
+    verdict = phase("verify", {"units": units, "shards": shards,
+                               "allocations": [item["identity"] for item in row["allocations"]]})
+    require(verdict.get("status") == "complete" and verdict.get("source") == source
+            and verdict.get("generation") == generation, "adapter did not verify this execution")
+    postgres = []
+    for allocation in row["allocations"]:
+        postgres.append(command((*DOCKER, "exec", "--user", "postgres", allocation["id"],
+                                 "psql", "-XAt", "-d", "postgres", "-c",
+                                 "SELECT numbackends,blks_read,blks_hit FROM pg_stat_database "
+                                 f"WHERE datname='{settings['database']}'"), env=env))
+        database_marker(allocation["id"], env, settings["role"], settings["database"],
+                        settings["marker"] + ":" + allocation["identity"])
+    save(evidence / "postgres.json", {"units": ["backends", "blocks_read", "blocks_hit"], "rows": postgres})
+    require(candidate(Path(row["checkout"])) == source, "candidate changed during verification")
+    observe(force=True)
+    return history_path, units, verdict.get("durations_us")
+
+
+def main(argv):
+    global EXECUTION_CHECK
+    parser = argparse.ArgumentParser(prog="devcore-project verify")
+    parser.add_argument("--adapter", help="explicit repository-relative path to a committed v1 adapter")
+    parser.add_argument("--seed", type=int, default=17)
+    parser.add_argument("--workers", type=int, default=4, choices=(1, 2, 4), help="upper bound")
+    parser.add_argument("--wait", type=int, default=180, help="maximum admission wait in seconds")
+    parser.add_argument("--timeout", type=int, default=3600, help="maximum execution time in seconds")
+    parser.add_argument("--cold", action="store_true", help="prepare fresh inputs without deleting the cache")
+    parser.add_argument("--deep", action="store_true", help="request the project's deep verification")
+    parser.add_argument("--recover", action="store_true", help="reconcile abandoned executions without starting one")
+    parser.add_argument("--confirm-drained-absent", metavar="GENERATION:PORT",
+                        help="with --recover, certify the old Docker request cannot still complete")
+    args = parser.parse_args(argv)
+    require(args.recover or args.confirm_drained_absent is None, "absence confirmation requires --recover")
+    require(1 <= args.wait <= 1800 and 1 <= args.timeout <= 7200 and 0 <= args.seed <= 1_000_000,
+            "invalid wait, execution timeout or seed")
+    require(bool(args.adapter) != args.recover, "select an adapter or --recover")
+    require(ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0 and hasattr(os, "pidfd_open"),
+            "verification requires Linux process supervision")
+    signal.signal(signal.SIGINT, cancelled)
+    signal.signal(signal.SIGTERM, cancelled)
+    # One authority per workstation UID, independent of project or XDG overrides.
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+    state = private(home / ".local/state/devcore-verification-v1")
+    require("," not in str(state), "verification state path contains a Docker mount delimiter")
+    if args.recover:
+        with lock(state / "admission.lock"):
+            if args.confirm_drained_absent is not None:
+                confirm_drained_absent(state, args.confirm_drained_absent)
+            active = reconcile(state, None)
+            require(not any(row.get("cleanup") == "quarantined" for row in active),
+                    "owned resources remain quarantined")
+        print("Verification recovery complete.")
+        return 0
+    root = Path.cwd()
+    require(command(("git", "rev-parse", "--show-toplevel"), cwd=root) == str(root),
+            "run verification from the project checkout root")
+    args.adapter = checked_path(args.adapter)
+    source = candidate(root)
+    require(command(("git", "ls-tree", "HEAD", "--", args.adapter), cwd=root).startswith("100755 blob "),
+            "adapter must be a tracked executable")
+    generation = uuid.uuid4().hex
+    run = private(state / f"run-{generation}")
+    row = {"generation": generation, "owner": process_identity(os.getpid()), "checkout": str(root),
+           "source": source, "allocations": [], "cleanup": "pending"}
+    row_state(run, row, "planned")
+    terminal = "failed"
+    exit_code = 1
+    resources = None
+    try:
+        admission_deadline = time.monotonic() + args.wait
+        with lock(state / "admission.lock", wait=args.wait):
+            check_cancelled()
+            row["queued"] = time.monotonic_ns()
+            row_state(run, row, "waiting")
+        admit(state, run, row, args.workers, admission_deadline)
+        observe, resources = execution_guard(state, generation, args.timeout)
+        EXECUTION_CHECK = observe
+        history, units, durations = execute(state, run, row, source, args, observe)
+        check_cancelled()
+        terminal, exit_code = "completed", 0
+    except KeyboardInterrupt:
+        terminal, exit_code = "cancelled", 130
+        row["failure"] = "interrupted"
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, ExecutionLimit, subprocess.SubprocessError) as error:
+        row["failure"] = str(error) if isinstance(error, (ValueError, ExecutionLimit)) else type(error).__name__
+    finally:
+        EXECUTION_CHECK = None
+        # A dead or unclean run stays charged until recovery proves cleanup.
+        try:
+            clean = cleanup(row, run)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            clean = False
+        row["cleanup"] = "clean" if clean else "quarantined"
+        if not clean:
+            terminal, exit_code = "incomplete", 1
+            row.setdefault("failure", "cleanup could not be proven")
+        if exit_code == 0:
+            try:
+                EXECUTION_CHECK = observe
+                observe(force=True)
+                require(candidate(root) == source, "candidate changed before completion")
+                observe(force=True)
+                publish_history(history, units, durations, validate=lambda: observe(force=True))
+            except KeyboardInterrupt:
+                terminal, exit_code, row["failure"] = "cancelled", 130, "interrupted"
+            except ExecutionLimit as error:
+                terminal, exit_code, row["failure"] = "failed", 1, str(error)
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                terminal, exit_code, row["failure"] = "incomplete", 1, "final freshness or timing publication failed"
+            finally:
+                EXECUTION_CHECK = None
+        if resources is not None:
+            save(private(run / "evidence") / "resources.json", resources)
+        row_state(run, row, terminal)
+    if exit_code:
+        print(f"Verification {terminal}: {row['failure']}. Evidence: {run}", file=sys.stderr)
+    else:
+        print(f"Verification completed with {len(row['allocations'])} worker(s). Evidence: {run}")
+    return exit_code
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main(sys.argv[1:]))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        message = str(error) if isinstance(error, ValueError) else type(error).__name__
+        raise SystemExit(f"ERROR: {message}") from None
+# DEVCORE_VERIFY_PYTHON_END
+DEVCORE_VERIFY_PYTHON
+}
+
 main() {
   need_cmd python3
   local cmd="${1-help}"; shift || true
@@ -2669,6 +3729,10 @@ main() {
       ;;
   esac
   case "$cmd" in
+    verify)
+      require_no_xtrace
+      verify_main "$@"
+      ;;
     slots)
       require_no_xtrace
       slots_main "$@"

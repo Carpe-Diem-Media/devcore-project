@@ -41,3 +41,7 @@ Unreleased 1.2.0 source adds a separate exact NewYou manifest and verified GitHu
 Provisioning also refuses before credential generation or role creation if legacy `new_you_test` permits PUBLIC CONNECT or its effective ACL cannot be established. Existing legacy privileges are never changed automatically. The separate owner-approved connection-boundary prerequisite remains unresolved; the disposable cleanup receipt does not authorize legacy ACL changes.
 
 Generation credentials stay in the existing canonical secret file under the shared state lock. Command rendering removes temporary secret snapshots after use. Logs redact known project/generation secret bytes across read boundaries; do not publish raw application output or participant data. Interrupted ownership or uncertain cleanup quarantines resources. No elapsed lease timeout authorizes reclaiming a resource or terminating a client.
+
+## Disposable verification
+
+The opt-in verifier owns only its fresh containers and exact run identities. It never reads the central DEV/TEST secrets or changes any shared service. Its registry, disposable credentials and private worker state are user-owned. Project adapters execute as trusted local code. Docker ownership, process identity, port reservations and the limits of this trust model are specified in [parallel verification](parallel-verification.md).
