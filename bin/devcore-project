@@ -2688,9 +2688,20 @@ IMAGE = "postgres:18.6-alpine"
 PROTOCOL = 1
 TOKEN = "DEVCORE_VERIFY_GENERATION"
 LABEL = "io.devcore.verify.generation"
+ALLOCATION_LABEL = "io.devcore.verify.allocation"
 GIB = 1024 ** 3
 BOOT = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 CANCELLED = False
+EXECUTION_CHECK = None
+
+
+class ExecutionLimit(Exception):
+    pass
+
+
+def checkpoint():
+    if EXECUTION_CHECK is not None:
+        EXECUTION_CHECK()
 
 
 def require(condition, message):
@@ -2767,6 +2778,7 @@ def lock(path, wait=30):
                 break
             except BlockingIOError:
                 check_cancelled()
+                checkpoint()
                 require(time.monotonic() < deadline, "timed out acquiring verification lock")
                 time.sleep(0.05)
         yield
@@ -2861,12 +2873,32 @@ def drain(generation, include_adopted=False, deadline=None):
     return not list(tagged_processes(generation)) and not (include_adopted and list(adopted_processes()))
 
 
-def command(argv, *, cwd=None, env=None, data=None, timeout=20):
+def command(argv, *, cwd=None, env=None, data=None, timeout=20, allow_failure=False):
     # Diagnostics expose a stage, never SQL, environment values or Docker stderr.
-    result = subprocess.run(argv, cwd=cwd, env=env, input=data, capture_output=True,
-                            text=True, timeout=timeout)
-    require(result.returncode == 0, f"{argv[0]} command failed (exit {result.returncode})")
-    return result.stdout.strip()
+    checkpoint()
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(argv[0], timeout)
+                try:
+                    stdout, _ = child.communicate(input=data, timeout=min(0.2, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    data = None  # communicate retains pending input after a timeout.
+                    checkpoint()
+        except BaseException:
+            child.kill()
+            child.wait()
+            raise
+    checkpoint()
+    if allow_failure and child.returncode != 0:
+        return None
+    require(child.returncode == 0, f"{argv[0]} command failed (exit {child.returncode})")
+    return stdout.strip()
 
 
 def child_environment(generation, schedulers, work):
@@ -2969,6 +3001,7 @@ def cache_manifest(root, paths):
         require(path.is_dir() and not path.is_symlink(), "missing cache root")
         for directory, subdirectories, files in os.walk(path, followlinks=False):
             for child in sorted(subdirectories + files):
+                checkpoint()
                 entry = Path(directory) / child
                 key = str(entry.relative_to(root))
                 mode = entry.lstat().st_mode
@@ -2979,8 +3012,12 @@ def cache_manifest(root, paths):
                             "unsafe cache symlink")
                     rows[key] = ["link", target]
                 elif stat.S_ISREG(mode):
+                    checksum = hashlib.sha256()
                     with entry.open("rb") as handle:
-                        rows[key] = [stat.S_IMODE(mode), hashlib.file_digest(handle, "sha256").hexdigest()]
+                        for block in iter(lambda: handle.read(1024 * 1024), b""):
+                            checkpoint()
+                            checksum.update(block)
+                    rows[key] = [stat.S_IMODE(mode), checksum.hexdigest()]
                 elif stat.S_ISDIR(mode):
                     rows[key] = ["directory", stat.S_IMODE(mode)]
                 else:
@@ -3009,7 +3046,7 @@ def weights_and_history(path, units):
     return weights, rows
 
 
-def publish_history(path, units, durations):
+def publish_history(path, units, durations, validate=None):
     require(isinstance(durations, dict) and units.keys() == durations.keys() and
             all(type(value) is int and 0 < value <= 3_600_000_000 for value in durations.values()),
             "adapter did not supply complete validated timing")
@@ -3018,20 +3055,44 @@ def publish_history(path, units, durations):
         for unit, value in durations.items():
             prior = history.get(unit, {}).get("samples", [])
             history[unit] = {"blob": units[unit], "samples": [*prior, value][-5:]}
+        if validate is None:
+            save(path, history)
+            return
+        previous = read(path) if path.exists() else None
+        validate()
         save(path, history)
+        try:
+            validate()
+        except (ExecutionLimit, KeyboardInterrupt):
+            if previous is None:
+                path.unlink()
+            else:
+                save(path, previous)
+            raise
 
 
-def container_info(name, env, timeout=20):
-    identifiers = command((*DOCKER, "container", "ls", "-aq", "--no-trunc", "--filter", f"name=^/{name}$"),
+def docker_inventory(selector, env, timeout):
+    identifiers = command((*DOCKER, "container", "ls", "-aq", "--no-trunc", "--filter", selector),
                           env=env, timeout=timeout).splitlines()
+    require(all(re.fullmatch(r"[0-9a-f]{64}", item) for item in identifiers),
+            "invalid Docker inventory")
     if not identifiers:
-        return None
-    require(len(identifiers) == 1 and re.fullmatch(r"[0-9a-f]{64}", identifiers[0]),
-            "ambiguous Docker allocation")
-    result = json.loads(command((*DOCKER, "container", "inspect", identifiers[0]), env=env, timeout=timeout))
-    require(len(result) == 1 and result[0]["Id"] == identifiers[0] and result[0]["Name"] == "/" + name,
+        return []
+    rows = json.loads(command((*DOCKER, "container", "inspect", *identifiers), env=env, timeout=timeout))
+    require({info["Id"] for info in rows} == set(identifiers) and len(rows) == len(identifiers),
+            "Docker inventory changed during lookup")
+    return rows
+
+
+def container_info(identifier, env, timeout=20):
+    rows = docker_inventory(f"id={identifier}", env, timeout)
+    require(not rows or (len(rows) == 1 and rows[0]["Id"] == identifier),
             "unexpected Docker allocation identity")
-    return result[0]
+    return rows[0] if rows else None
+
+
+def owned_containers(allocation, env, timeout):
+    return docker_inventory(f"label={ALLOCATION_LABEL}={allocation['identity']}", env, timeout)
 
 
 def database_marker(container, env, role, name, marker):
@@ -3050,25 +3111,30 @@ def create_database(row, allocation, settings, run, env, observe):
     admin = run / (allocation["name"] + ".admin")
     admin.write_text(uuid.uuid4().hex + uuid.uuid4().hex + "\n")
     password = uuid.uuid4().hex + uuid.uuid4().hex
+    checkpoint()
+    allocation["creation"] = "uncertain"
+    save(run / "state.json", row)
     container = command((*DOCKER, "create", "--pull", "never", "--name", allocation["name"],
-                         "--label", f"{LABEL}={row['generation']}", "--publish",
+                         "--label", f"{LABEL}={row['generation']}",
+                         "--label", f"{ALLOCATION_LABEL}={allocation['identity']}", "--publish",
                          f"127.0.0.1:{allocation['port']}:5432", "--tmpfs", "/var/lib/postgresql",
                          "--mount", f"type=bind,src={admin},dst=/run/admin-password,readonly",
                          "--env", "POSTGRES_PASSWORD_FILE=/run/admin-password", IMAGE), env=env)
     require(re.fullmatch(r"[0-9a-f]{64}", container), "Docker did not return an exact container ID")
     allocation["id"] = container
     save(run / "state.json", row)
-    info = container_info(allocation["name"], env)
-    require(info and info["Id"] == container and info["Config"]["Labels"].get(LABEL) == row["generation"],
-            "Docker ownership mismatch before startup")
+    info = container_info(container, env)
+    verify_ownership(info, row["generation"], allocation)
+    allocation["creation"] = "verified"
+    save(run / "state.json", row)
     command((*DOCKER, "start", container), env=env, timeout=30)
     require(command((*DOCKER, "port", container, "5432/tcp"), env=env) ==
             f"127.0.0.1:{allocation['port']}", "Docker bound an unexpected endpoint")
     for _ in range(60):
         observe()
-        ready = subprocess.run((*DOCKER, "exec", container, "pg_isready", "-h", "127.0.0.1", "-q"),
-                               env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-        if ready.returncode == 0:
+        ready = command((*DOCKER, "exec", container, "pg_isready", "-h", "127.0.0.1", "-q"),
+                        env=env, timeout=5, allow_failure=True)
+        if ready is not None:
             break
         time.sleep(0.25)
     else:
@@ -3085,6 +3151,13 @@ def create_database(row, allocation, settings, run, env, observe):
     return {"DEVCORE_VERIFY_DB_HOST": "127.0.0.1", "DEVCORE_VERIFY_DB_PORT": str(allocation["port"]),
             "DEVCORE_VERIFY_DB_ROLE": role, "DEVCORE_VERIFY_DB_NAME": name,
             "DEVCORE_VERIFY_DB_PASSWORD": password, "DEVCORE_VERIFY_DB_ID": allocation["identity"]}
+
+
+def verify_ownership(info, generation, allocation):
+    labels = (info["Config"]["Labels"] or {}) if info else {}
+    require(labels.get(LABEL) == generation and
+            (allocation.get("creation") is None or labels.get(ALLOCATION_LABEL) == allocation["identity"]),
+            "refused to clean a container with different ownership")
 
 
 def cleanup(row, run, deadline=None):
@@ -3108,15 +3181,40 @@ def cleanup(row, run, deadline=None):
         timeout = min(20, deadline - time.monotonic()) / 2
         require(timeout > 0, "recovery deadline reached")
         return timeout
+    unresolved = False
     for allocation in row["allocations"]:
-        info = container_info(allocation["name"], env, remaining())
+        creation = allocation.get("creation")
+        if creation in ("not-submitted", "absent"):
+            (run / (allocation["name"] + ".admin")).unlink(missing_ok=True)
+            continue
+        identifier = allocation["id"]
+        if identifier is not None:
+            info = container_info(identifier, env, remaining())
+        else:
+            # A missing name or label is only a snapshot, never proof that
+            # a create request lost by the client cannot commit later.
+            matches = owned_containers(allocation, env, remaining())
+            require(len(matches) <= 1, "multiple containers claim one allocation")
+            if not matches:
+                unresolved = True
+                continue
+            info = matches[0]
         if info is not None:
-            require(info["Config"]["Labels"].get(LABEL) == generation and
-                    (allocation["id"] is None or info["Id"] == allocation["id"]),
-                    "refused to clean a container with different ownership")
-            command((*DOCKER, "rm", "-fv", info["Id"]), env=env, timeout=remaining())
-        require(container_info(allocation["name"], env, remaining()) is None, "owned container still exists")
+            verify_ownership(info, generation, allocation)
+            identifier = info["Id"]
+            allocation["id"] = identifier
+            # Persist the exact ID before attempting removal so recovery
+            # can prove absence if interrupted after Docker removes it.
+            save(run / "state.json", row)
+            command((*DOCKER, "rm", "-fv", identifier), env=env, timeout=remaining())
+            require(container_info(identifier, env, remaining()) is None, "owned container still exists")
+        if creation is not None:
+            require(not owned_containers(allocation, env, remaining()), "allocation label still present")
         (run / (allocation["name"] + ".admin")).unlink(missing_ok=True)
+        allocation["creation"] = "absent"
+        save(run / "state.json", row)
+    if unresolved:
+        return False
     temporary = run / "work"
     if temporary.exists():
         shutil.rmtree(temporary)
@@ -3191,7 +3289,7 @@ def admit(state, run, row, preferred, deadline):
             workers = worker_count(preferred, len(ports), 4 - len(reserved), headroom(metrics))
             if older["generation"] == row["generation"] and workers and not overlap:
                 row["allocations"] = [{"port": port, "identity": uuid.uuid4().hex, "id": None,
-                                       "name": f"dc-verify-{row['generation']}-{port}"}
+                                       "creation": "not-submitted", "name": f"dc-verify-{row['generation']}-{port}"}
                                       for port in ports[:workers]]
                 row["admission"] = metrics
                 row_state(run, row, "admitted")
@@ -3344,26 +3442,19 @@ def copy_cache(source, target, paths, *, env):
                 env=env, timeout=180)
 
 
-def execute(state, run, row, source, args):
-    generation = row["generation"]
-    evidence = private(run / "evidence")
-    workspace = private(run / "work")
-    control = workspace / "control"
-    count = len(row["allocations"])
-    schedulers = min(4, max(1, (row["admission"]["cpus"] - 2) // count))
-    row["schedulers"] = schedulers
-    row_state(run, row, "preparing")
+def execution_guard(state, generation, timeout):
     baseline = sample(state)
     samples = []
     next_sample = 0
-    deadline = time.monotonic() + args.timeout
+    deadline = time.monotonic() + timeout
 
-    def observe():
+    def observe(force=False):
         nonlocal next_sample
         check_cancelled()
         instant = time.monotonic()
-        require(instant < deadline, "verification execution timed out")
-        if instant < next_sample:
+        if instant >= deadline:
+            raise ExecutionLimit("verification execution timed out")
+        if not force and instant < next_sample:
             return
         measured = sample(state)
         measured["at"] = time.time()
@@ -3378,84 +3469,95 @@ def execute(state, run, row, source, args):
                 continue
         samples.append(measured)
         next_sample = instant + 1
-        require(measured["available"] >= 2 * GIB and measured["swap_out"] - baseline["swap_out"] < GIB,
-                "workstation memory or swap threshold exceeded")
+        if measured["available"] < 2 * GIB or measured["swap_out"] - baseline["swap_out"] >= GIB:
+            raise ExecutionLimit("workstation memory or swap threshold exceeded")
 
+    return observe, {"baseline": baseline, "samples": samples}
+
+
+def execute(state, run, row, source, args, observe):
+    generation = row["generation"]
+    evidence = private(run / "evidence")
+    workspace = private(run / "work")
+    control = workspace / "control"
+    count = len(row["allocations"])
+    schedulers = min(4, max(1, (row["admission"]["cpus"] - 2) // count))
+    row["schedulers"] = schedulers
+    row_state(run, row, "preparing")
     def spec(phase, work, name, request, env):
         return phase, work, args.adapter, {**binding, **request}, env, evidence / name
 
     binding = {"protocol": PROTOCOL, "generation": generation, "source": source, "seed": args.seed,
                "deep": args.deep, "evidence": str(evidence)}
-    try:
-        env = child_environment(generation, schedulers, workspace)
-        checkout(Path(row["checkout"]), control, source, env)
-        env = child_environment(generation, schedulers, control)
+    env = child_environment(generation, schedulers, workspace)
+    checkout(Path(row["checkout"]), control, source, env)
+    env = child_environment(generation, schedulers, control)
 
-        def phase(name, request=None, database=None):
-            return run_phase([spec(name, control, name, request or {}, {**env, **(database or {})})], observe)[0]
+    def phase(name, request=None, database=None):
+        return run_phase([spec(name, control, name, request or {}, {**env, **(database or {})})], observe)[0]
 
-        settings = adapter_description(phase("describe"))
-        paths = settings["cache_paths"]
-        for path in paths:
-            require(not (control / path).exists() and not (control / path).is_symlink(),
-                    "cache root overlays tracked or existing project state")
-        key = cache_signature(control, args.adapter, settings, env)
-        row["cache"] = prepare_cache(private(state / "cache"), control, key, paths,
-                                     lambda: phase("prepare"), args.cold, env)
-        inputs = private(workspace / "inputs")
-        copy_cache(control, inputs, paths, env=env)
-        databases = []
-        for allocation in row["allocations"]:
-            observe()
-            databases.append(create_database(row, allocation, settings, run, env, observe))
+    settings = adapter_description(phase("describe"))
+    paths = settings["cache_paths"]
+    for path in paths:
+        require(not (control / path).exists() and not (control / path).is_symlink(),
+                "cache root overlays tracked or existing project state")
+    key = cache_signature(control, args.adapter, settings, env)
+    row["cache"] = prepare_cache(private(state / "cache"), control, key, paths,
+                                 lambda: phase("prepare"), args.cold, env)
+    inputs = private(workspace / "inputs")
+    copy_cache(control, inputs, paths, env=env)
+    databases = []
+    for allocation in row["allocations"]:
+        observe()
+        databases.append(create_database(row, allocation, settings, run, env, observe))
 
-        discovered = phase("discover", {"allocation": row["allocations"][0]["identity"]}, databases[0])
-        units = inventory(discovered.get("units"))
-        require(len(units) >= count, "adapter has fewer independent units than admitted workers")
-        history_path = private(state / "timings") / f"{digest([key, schedulers])}.json"
-        weights, _ = weights_and_history(history_path, units)
-        shards = allocate(weights, count)
-        save(evidence / "plan.json", {"source": source, "shards": shards, "weights_us": weights,
-                                      "allocations": row["allocations"]})
-        require(phase("gates", {"allocation": row["allocations"][0]["identity"]},
-                      databases[0]).get("status") == "passed", "required application gates failed")
-        commands = []
-        for number, (shard, database, allocation) in enumerate(zip(shards, databases, row["allocations"]), 1):
-            observe()
-            work = workspace / f"worker-{number}"
-            checkout(Path(row["checkout"]), work, source, env)
-            copy_cache(inputs, work, paths, env=env)
-            worker_env = child_environment(generation, schedulers, work)
-            commands.append(spec("shard", work, f"shard-{number}",
-                                 {"shard": number, "allocation": allocation["identity"], "units": shard},
-                                 {**worker_env, **database}))
-        row_state(run, row, "running")
-        results = run_phase(commands, observe)
-        for number, (result, shard, allocation) in enumerate(zip(results, shards, row["allocations"]), 1):
-            verify_shard(result, generation, source, number, allocation["identity"], shard)
-        require(not list(tagged_processes(generation)) and not list(adopted_processes()),
-                "an adapter left an owned process after exit")
-        row_state(run, row, "verifying")
-        verdict = phase("verify", {"units": units, "shards": shards,
-                                   "allocations": [item["identity"] for item in row["allocations"]]})
-        require(verdict.get("status") == "complete" and verdict.get("source") == source
-                and verdict.get("generation") == generation, "adapter did not verify this execution")
-        postgres = []
-        for allocation in row["allocations"]:
-            postgres.append(command((*DOCKER, "exec", "--user", "postgres", allocation["id"],
-                                     "psql", "-XAt", "-d", "postgres", "-c",
-                                     "SELECT numbackends,blks_read,blks_hit FROM pg_stat_database "
-                                     f"WHERE datname='{settings['database']}'"), env=env))
-            database_marker(allocation["id"], env, settings["role"], settings["database"],
-                            settings["marker"] + ":" + allocation["identity"])
-        save(evidence / "postgres.json", {"units": ["backends", "blocks_read", "blocks_hit"], "rows": postgres})
-        require(candidate(Path(row["checkout"])) == source, "candidate changed during verification")
-        return history_path, units, verdict.get("durations_us")
-    finally:
-        save(evidence / "resources.json", {"baseline": baseline, "samples": samples})
+    discovered = phase("discover", {"allocation": row["allocations"][0]["identity"]}, databases[0])
+    units = inventory(discovered.get("units"))
+    require(len(units) >= count, "adapter has fewer independent units than admitted workers")
+    history_path = private(state / "timings") / f"{digest([key, schedulers])}.json"
+    weights, _ = weights_and_history(history_path, units)
+    shards = allocate(weights, count)
+    save(evidence / "plan.json", {"source": source, "shards": shards, "weights_us": weights,
+                                  "allocations": row["allocations"]})
+    require(phase("gates", {"allocation": row["allocations"][0]["identity"]},
+                  databases[0]).get("status") == "passed", "required application gates failed")
+    commands = []
+    for number, (shard, database, allocation) in enumerate(zip(shards, databases, row["allocations"]), 1):
+        observe()
+        work = workspace / f"worker-{number}"
+        checkout(Path(row["checkout"]), work, source, env)
+        copy_cache(inputs, work, paths, env=env)
+        worker_env = child_environment(generation, schedulers, work)
+        commands.append(spec("shard", work, f"shard-{number}",
+                             {"shard": number, "allocation": allocation["identity"], "units": shard},
+                             {**worker_env, **database}))
+    row_state(run, row, "running")
+    results = run_phase(commands, observe)
+    for number, (result, shard, allocation) in enumerate(zip(results, shards, row["allocations"]), 1):
+        verify_shard(result, generation, source, number, allocation["identity"], shard)
+    require(not list(tagged_processes(generation)) and not list(adopted_processes()),
+            "an adapter left an owned process after exit")
+    row_state(run, row, "verifying")
+    verdict = phase("verify", {"units": units, "shards": shards,
+                               "allocations": [item["identity"] for item in row["allocations"]]})
+    require(verdict.get("status") == "complete" and verdict.get("source") == source
+            and verdict.get("generation") == generation, "adapter did not verify this execution")
+    postgres = []
+    for allocation in row["allocations"]:
+        postgres.append(command((*DOCKER, "exec", "--user", "postgres", allocation["id"],
+                                 "psql", "-XAt", "-d", "postgres", "-c",
+                                 "SELECT numbackends,blks_read,blks_hit FROM pg_stat_database "
+                                 f"WHERE datname='{settings['database']}'"), env=env))
+        database_marker(allocation["id"], env, settings["role"], settings["database"],
+                        settings["marker"] + ":" + allocation["identity"])
+    save(evidence / "postgres.json", {"units": ["backends", "blocks_read", "blocks_hit"], "rows": postgres})
+    require(candidate(Path(row["checkout"])) == source, "candidate changed during verification")
+    observe(force=True)
+    return history_path, units, verdict.get("durations_us")
 
 
 def main(argv):
+    global EXECUTION_CHECK
     parser = argparse.ArgumentParser(prog="devcore-project verify")
     parser.add_argument("--adapter", help="explicit repository-relative path to a committed v1 adapter")
     parser.add_argument("--seed", type=int, default=17)
@@ -3498,6 +3600,7 @@ def main(argv):
     row_state(run, row, "planned")
     terminal = "failed"
     exit_code = 1
+    resources = None
     try:
         admission_deadline = time.monotonic() + args.wait
         with lock(state / "admission.lock", wait=args.wait):
@@ -3505,15 +3608,18 @@ def main(argv):
             row["queued"] = time.monotonic_ns()
             row_state(run, row, "waiting")
         admit(state, run, row, args.workers, admission_deadline)
-        history, units, durations = execute(state, run, row, source, args)
+        observe, resources = execution_guard(state, generation, args.timeout)
+        EXECUTION_CHECK = observe
+        history, units, durations = execute(state, run, row, source, args, observe)
         check_cancelled()
         terminal, exit_code = "completed", 0
     except KeyboardInterrupt:
         terminal, exit_code = "cancelled", 130
         row["failure"] = "interrupted"
-    except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
-        row["failure"] = str(error) if isinstance(error, ValueError) else type(error).__name__
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, ExecutionLimit, subprocess.SubprocessError) as error:
+        row["failure"] = str(error) if isinstance(error, (ValueError, ExecutionLimit)) else type(error).__name__
     finally:
+        EXECUTION_CHECK = None
         # A dead or unclean run stays charged until recovery proves cleanup.
         try:
             clean = cleanup(row, run)
@@ -3525,13 +3631,21 @@ def main(argv):
             row.setdefault("failure", "cleanup could not be proven")
         if exit_code == 0:
             try:
-                check_cancelled()
+                EXECUTION_CHECK = observe
+                observe(force=True)
                 require(candidate(root) == source, "candidate changed before completion")
-                publish_history(history, units, durations)
+                observe(force=True)
+                publish_history(history, units, durations, validate=lambda: observe(force=True))
             except KeyboardInterrupt:
                 terminal, exit_code, row["failure"] = "cancelled", 130, "interrupted"
+            except ExecutionLimit as error:
+                terminal, exit_code, row["failure"] = "failed", 1, str(error)
             except (OSError, ValueError, KeyError, subprocess.SubprocessError):
                 terminal, exit_code, row["failure"] = "incomplete", 1, "final freshness or timing publication failed"
+            finally:
+                EXECUTION_CHECK = None
+        if resources is not None:
+            save(private(run / "evidence") / "resources.json", resources)
         row_state(run, row, terminal)
     if exit_code:
         print(f"Verification {terminal}: {row['failure']}. Evidence: {run}", file=sys.stderr)

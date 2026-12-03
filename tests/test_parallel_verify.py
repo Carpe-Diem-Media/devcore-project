@@ -124,7 +124,7 @@ class ProtocolTests(unittest.TestCase):
         row = {"generation": generation, "allocations": [allocation]}
         settings = {"marker": "fixture", "role": "fixture_test", "database": "fixture_test"}
         docker = Mock(side_effect=[identity, ValueError("docker startup failed")])
-        info = {"Id": identity, "Config": {"Labels": {api["LABEL"]: generation}}}
+        info = {"Id": identity, "Config": {"Labels": {api["LABEL"]: generation, api["ALLOCATION_LABEL"]: allocation["identity"]}}}
         with (TemporaryDirectory() as root,
               patch.dict(api, {"command": docker, "container_info": lambda *args: info}),
               self.assertRaisesRegex(ValueError, "docker startup failed")):
@@ -134,3 +134,139 @@ class ProtocolTests(unittest.TestCase):
                 recorded = api["read"](Path(root) / "state.json")
                 self.assertEqual(recorded["allocations"][0]["id"], identity)
                 self.assertEqual(docker.call_count, 2)
+
+    def test_uncertain_creation_stays_charged_until_the_late_container_is_removed(self):
+        from unittest.mock import Mock, patch
+
+        api = engine()
+        generation, identity, identifier = "a" * 32, "b" * 32, "c" * 64
+        allocation = {"name": "expected", "id": None, "identity": identity, "creation": "uncertain"}
+        row = {"generation": generation, "owner": ["past-boot", 1, "1"], "allocations": [allocation]}
+        late = {"Id": identifier, "Name": "/renamed", "Config": {"Labels": {
+            api["LABEL"]: generation, "io.devcore.verify.allocation": identity}}}
+        with TemporaryDirectory() as directory:
+            run = Path(directory)
+            remove = Mock()
+            with patch.dict(api, {"container_info": Mock(return_value=None),
+                                  "owned_containers": Mock(return_value=[]), "command": remove}):
+                self.assertFalse(api["cleanup"](row, run))
+                remove.assert_not_called()
+            with patch.dict(api, {"owned_containers": Mock(side_effect=[[late], []]), "container_info": Mock(return_value=None),
+                                  "command": remove}):
+                self.assertTrue(api["cleanup"](row, run))
+                self.assertEqual(allocation["id"], identifier)
+                self.assertIn(identifier, remove.call_args.args[0])
+
+    def test_resource_checkpoint_interrupts_a_long_command(self):
+        from unittest.mock import patch
+        import sys
+        import time
+
+        api = engine()
+
+        def trip():
+            raise ValueError("workstation memory or swap threshold exceeded")
+
+        started = time.monotonic()
+        with (patch.dict(api, {"EXECUTION_CHECK": trip}),
+              self.assertRaisesRegex(ValueError, "swap threshold")):
+            api["command"]((sys.executable, "-c", "import time; time.sleep(2)"))
+        self.assertLess(time.monotonic() - started, 1.5)
+
+    def test_known_container_is_removed_by_id_even_when_renamed(self):
+        from unittest.mock import Mock, patch
+
+        api = engine()
+        identifier = "c" * 64
+        allocation = {"name": "reserved-name", "id": identifier, "identity": "owned", "creation": "verified"}
+        row = {"generation": "generation", "owner": ["past-boot", 1, "1"], "allocations": [allocation]}
+        owned = {"Id": identifier, "Name": "/renamed", "Config": {"Labels": {
+            api["LABEL"]: "generation", api["ALLOCATION_LABEL"]: "owned"}}}
+        exact_lookup = Mock(side_effect=[owned, None])
+        remove = Mock()
+        with (TemporaryDirectory() as run,
+              patch.dict(api, {"container_info": exact_lookup, "owned_containers": Mock(return_value=[]),
+                               "command": remove})):
+            self.assertTrue(api["cleanup"](row, Path(run)))
+        self.assertEqual([call.args[0] for call in exact_lookup.call_args_list], [identifier, identifier])
+        self.assertEqual(remove.call_args.args[0][-1], identifier)
+
+    def test_final_pressure_failure_rolls_back_timing_publication(self):
+        from unittest.mock import Mock
+
+        api = engine()
+        with TemporaryDirectory() as root:
+            history = Path(root) / "timing.json"
+            api["publish_history"](history, {"a": "blob"}, {"a": 5})
+            original = history.read_bytes()
+            validate = Mock(side_effect=[None, api["ExecutionLimit"]("swap threshold")])
+            with self.assertRaisesRegex(api["ExecutionLimit"], "swap threshold"):
+                api["publish_history"](history, {"a": "blob"}, {"a": 20}, validate)
+            self.assertEqual(history.read_bytes(), original)
+
+    def test_final_guard_forces_a_fresh_swap_measurement(self):
+        from unittest.mock import Mock, patch
+
+        api = engine()
+        initial = {"available": 4 * api["GIB"], "swap_out": 0}
+        tripped = {**initial, "swap_out": api["GIB"]}
+        samples = Mock(side_effect=[initial, initial.copy(), tripped])
+        with patch.dict(api, {"sample": samples, "tagged_processes": lambda _: []}):
+            observe, evidence = api["execution_guard"](Path("."), "generation", 60)
+            observe()
+            observe()  # Normal monitoring is rate-limited.
+            with self.assertRaisesRegex(api["ExecutionLimit"], "swap threshold"):
+                observe(force=True)
+            self.assertEqual(evidence["samples"][-1]["swap_out"], api["GIB"])
+
+    def test_create_timeout_is_recorded_before_the_client_is_started(self):
+        import subprocess
+        from unittest.mock import patch
+
+        api = engine()
+        allocation = {"name": "expected", "port": 55434, "id": None, "identity": "a" * 32,
+                      "creation": "not-submitted"}
+        row = {"generation": "b" * 32, "allocations": [allocation]}
+        settings = {"marker": "test", "role": "fixture_test", "database": "fixture_test"}
+        with TemporaryDirectory() as directory:
+            run = Path(directory)
+
+            def timeout(*args, **kwargs):
+                recorded = api["read"](run / "state.json")["allocations"][0]
+                self.assertEqual(recorded["creation"], "uncertain")
+                self.assertIsNone(recorded["id"])
+                raise subprocess.TimeoutExpired("docker", 20)
+
+            with (patch.dict(api, {"command": timeout}),
+                  self.assertRaises(subprocess.TimeoutExpired)):
+                api["create_database"](row, allocation, settings, run, {}, lambda: None)
+            self.assertEqual(allocation["creation"], "uncertain")
+
+    def test_pressure_after_application_verification_cannot_report_success(self):
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        api = engine()
+        root = Path.cwd()
+        source = {"head": "head", "tree": "tree"}
+        passed = {"available": 4 * api["GIB"], "swap_out": 0}
+        pressure = {**passed, "swap_out": api["GIB"]}
+        with TemporaryDirectory() as home:
+            history = Path(home) / "timing.json"
+            publish = Mock()
+            cleanup = Mock(return_value=True)
+            with (patch.dict(api, {
+                "candidate": Mock(return_value=source), "command": Mock(side_effect=[str(root), "100755 blob "]),
+                "admit": Mock(), "execute": Mock(return_value=(history, {"a": "blob"}, {"a": 5})),
+                "sample": Mock(side_effect=[passed, pressure]), "publish_history": publish,
+                "cleanup": cleanup, "tagged_processes": lambda _: [],
+            }), patch.object(api["pwd"], "getpwuid", return_value=SimpleNamespace(pw_dir=home)),
+                patch.object(api["signal"], "signal"), redirect_stderr(StringIO()), redirect_stdout(StringIO())):
+                self.assertEqual(api["main"](["--adapter", "adapter"]), 1)
+            row = api["read"](next(Path(home).glob(".local/state/*/run-*/state.json")))
+            self.assertEqual((row["state"], row["cleanup"]), ("failed", "clean"))
+            self.assertIn("swap threshold", row["failure"])
+            cleanup.assert_called_once()
+            publish.assert_not_called()

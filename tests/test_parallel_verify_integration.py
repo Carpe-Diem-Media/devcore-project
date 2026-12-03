@@ -128,11 +128,18 @@ class ParallelVerificationIntegration(unittest.TestCase):
             self.assertNotEqual(active["allocations"][0]["port"], 55434)
             worker.kill()
             worker.communicate(timeout=10)
+            allocation = active["allocations"][0]
+            subprocess.run(["docker", "--host", "unix:///var/run/docker.sock", "rename",
+                            allocation["id"], allocation["name"] + "-renamed"], check=True,
+                           capture_output=True, timeout=10)
             recovered = subprocess.run([CLI, "verify", "--recover"], text=True, capture_output=True,
                                        timeout=35)
             self.assertEqual(recovered.returncode, 0, recovered.stderr)
             state = json.loads((run / "state.json").read_text())
             self.assertEqual((state["state"], state["cleanup"]), ("incomplete", "clean"))
+            self.assertEqual(subprocess.run(["docker", "--host", "unix:///var/run/docker.sock",
+                                             "inspect", allocation["id"]], capture_output=True,
+                                            timeout=10).returncode, 1)
             self.assertEqual(occupied.getsockname()[1], 55434)
             self.finish(self.launch(project, workers=1), 0)
 
