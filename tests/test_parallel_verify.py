@@ -164,14 +164,31 @@ class ProtocolTests(unittest.TestCase):
 
         api = engine()
 
-        def trip():
-            raise ValueError("workstation memory or swap threshold exceeded")
+        launched = []
+        popen = api["subprocess"].Popen
+        with TemporaryDirectory() as directory:
+            marker = Path(directory) / "running"
 
-        started = time.monotonic()
-        with (patch.dict(api, {"EXECUTION_CHECK": trip}),
-              self.assertRaisesRegex(ValueError, "swap threshold")):
-            api["command"]((sys.executable, "-c", "import time; time.sleep(2)"))
-        self.assertLess(time.monotonic() - started, 1.5)
+            def start(*args, **kwargs):
+                process = popen(*args, **kwargs)
+                launched.append(process)
+                return process
+
+            def trip():
+                if marker.exists():
+                    self.assertIsNone(launched[0].poll())
+                    raise api["ExecutionLimit"]("workstation memory or swap threshold exceeded")
+
+            script = "import pathlib, sys, time; pathlib.Path(sys.argv[1]).touch(); time.sleep(10)"
+            started = time.monotonic()
+            with (patch.dict(api, {"EXECUTION_CHECK": trip}),
+                  patch.object(api["subprocess"], "Popen", start),
+                  self.assertRaisesRegex(api["ExecutionLimit"], "swap threshold")):
+                api["command"]((sys.executable, "-c", script, str(marker)), timeout=5)
+            self.assertLess(time.monotonic() - started, 3)
+            self.assertEqual(len(launched), 1)
+            self.assertIsNotNone(launched[0].poll())
+
 
     def test_known_container_is_removed_by_id_even_when_renamed(self):
         from unittest.mock import Mock, patch
@@ -270,3 +287,66 @@ class ProtocolTests(unittest.TestCase):
             self.assertIn("swap threshold", row["failure"])
             cleanup.assert_called_once()
             publish.assert_not_called()
+
+    def test_proven_non_submission_releases_capacity(self):
+        from unittest.mock import Mock, patch
+
+        for failure in ("guard", "launch"):
+            with self.subTest(failure=failure), TemporaryDirectory() as directory:
+                api = engine()
+                run = Path(directory)
+                allocation = {"name": "expected", "port": 55434, "id": None, "identity": "a" * 32,
+                              "creation": "not-submitted"}
+                row = {"generation": "b" * 32, "owner": ["past-boot", 1, "1"],
+                       "allocations": [allocation]}
+                settings = {"marker": "test", "role": "fixture_test", "database": "fixture_test"}
+                gate = Mock(side_effect=[None, api["ExecutionLimit"]("pressure")]) if failure == "guard" else Mock()
+                launch = Mock(side_effect=FileNotFoundError("docker"))
+                with (patch.dict(api, {"EXECUTION_CHECK": gate}),
+                      patch.object(api["subprocess"], "Popen", launch),
+                      self.assertRaises(api["ExecutionLimit"] if failure == "guard" else FileNotFoundError)):
+                    api["create_database"](row, allocation, settings, run, {}, lambda: None)
+                self.assertEqual(launch.call_count, int(failure == "launch"))
+                self.assertEqual(api["read"](run / "state.json")["allocations"][0]["creation"], "not-submitted")
+                self.assertTrue(api["cleanup"](row, run))
+
+    def test_final_validation_io_error_restores_timing_history(self):
+        from unittest.mock import Mock
+
+        api = engine()
+        with TemporaryDirectory() as directory:
+            history = Path(directory) / "timing.json"
+            api["publish_history"](history, {"a": "blob"}, {"a": 5})
+            previous = history.read_bytes()
+            with self.assertRaisesRegex(OSError, "sampling unavailable"):
+                api["publish_history"](history, {"a": "blob"}, {"a": 20},
+                                       Mock(side_effect=[None, OSError("sampling unavailable")]))
+            self.assertEqual(history.read_bytes(), previous)
+
+    def test_operator_confirmation_requires_abandoned_empty_allocation_then_releases_it(self):
+        from unittest.mock import Mock, patch
+
+        api = engine()
+        generation = "a" * 32
+        target = f"{generation}:55434"
+        allocation = {"name": f"dc-verify-{generation}-55434", "port": 55434, "id": None,
+                      "identity": "b" * 32, "creation": "uncertain"}
+        row = {"generation": generation, "owner": ["past-boot", 1, "1"], "allocations": [allocation],
+               "cleanup": "quarantined", "state": "incomplete"}
+        inventory = Mock(return_value=[])
+        with (TemporaryDirectory() as directory,
+              patch.dict(api, {"owned_containers": Mock(return_value=[]), "docker_inventory": inventory,
+                               "tagged_processes": lambda _: [], "available_ports": lambda _: [55434]})):
+            state = Path(directory)
+            run = api["private"](state / f"run-{generation}")
+            api["save"](run / "state.json", row)
+            self.assertEqual(len(api["reconcile"](state, None)[0]["allocations"]), 1)
+            inventory.return_value = [{"Id": "foreign"}]
+            with self.assertRaisesRegex(ValueError, "still shows"):
+                api["confirm_drained_absent"](state, target)
+            self.assertEqual(api["read_run"](run)["allocations"][0]["creation"], "uncertain")
+            inventory.return_value = []
+            api["confirm_drained_absent"](state, target)
+            self.assertEqual(api["reconcile"](state, None), [])
+            self.assertEqual(api["read_run"](run)["cleanup"], "clean")
+            self.assertEqual(api["worker_count"](1, 1, 4, 4), 1)

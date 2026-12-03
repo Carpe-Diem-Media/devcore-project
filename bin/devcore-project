@@ -2873,12 +2873,24 @@ def drain(generation, include_adopted=False, deadline=None):
     return not list(tagged_processes(generation)) and not (include_adopted and list(adopted_processes()))
 
 
-def command(argv, *, cwd=None, env=None, data=None, timeout=20, allow_failure=False):
+def command(argv, *, cwd=None, env=None, data=None, timeout=20, allow_failure=False, on_not_started=None):
     # Diagnostics expose a stage, never SQL, environment values or Docker stderr.
-    checkpoint()
+    try:
+        checkpoint()
+    except BaseException:
+        if on_not_started is not None:
+            on_not_started()
+        raise
     deadline = time.monotonic() + timeout
-    with subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
+    try:
+        process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE if data is not None else subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    except OSError:
+        # Popen reports failed exec before returning a process handle.
+        if on_not_started is not None:
+            on_not_started()
+        raise
+    with process as child:
         try:
             while True:
                 remaining = deadline - time.monotonic()
@@ -3063,7 +3075,8 @@ def publish_history(path, units, durations, validate=None):
         save(path, history)
         try:
             validate()
-        except (ExecutionLimit, KeyboardInterrupt):
+        except BaseException:
+            # Restore the previous registry for any failed final validation.
             if previous is None:
                 path.unlink()
             else:
@@ -3114,12 +3127,18 @@ def create_database(row, allocation, settings, run, env, observe):
     checkpoint()
     allocation["creation"] = "uncertain"
     save(run / "state.json", row)
+
+    def not_started():
+        allocation["creation"] = "not-submitted"
+        save(run / "state.json", row)
+
     container = command((*DOCKER, "create", "--pull", "never", "--name", allocation["name"],
                          "--label", f"{LABEL}={row['generation']}",
                          "--label", f"{ALLOCATION_LABEL}={allocation['identity']}", "--publish",
                          f"127.0.0.1:{allocation['port']}:5432", "--tmpfs", "/var/lib/postgresql",
                          "--mount", f"type=bind,src={admin},dst=/run/admin-password,readonly",
-                         "--env", "POSTGRES_PASSWORD_FILE=/run/admin-password", IMAGE), env=env)
+                         "--env", "POSTGRES_PASSWORD_FILE=/run/admin-password", IMAGE), env=env,
+                        on_not_started=not_started)
     require(re.fullmatch(r"[0-9a-f]{64}", container), "Docker did not return an exact container ID")
     allocation["id"] = container
     save(run / "state.json", row)
@@ -3247,6 +3266,29 @@ def read_run(path):
                 "invalid registered disposable allocation")
         ports.add(port)
     return row
+
+
+def confirm_drained_absent(state, target):
+    match = re.fullmatch(r"([0-9a-f]{32}):(5543[4-7])", target)
+    require(match is not None, "expected GENERATION:PORT")
+    generation, port_text = match.groups()
+    port = int(port_text)
+    run = state / f"run-{generation}"
+    require(run.is_dir(), "verification run does not exist")
+    row = read_run(run)
+    require(row["cleanup"] == "quarantined" and not owner_alive(row)
+            and not list(tagged_processes(generation)), "allocation is not an abandoned quarantine")
+    allocation = next((item for item in row["allocations"] if item["port"] == port), None)
+    require(allocation is not None and allocation["id"] is None
+            and allocation.get("creation") in (None, "uncertain"), "allocation is not an unresolved create")
+    env = dict(os.environ)
+    require(not owned_containers(allocation, env, 20)
+            and not docker_inventory(f"label={LABEL}={generation}", env, 20)
+            and not docker_inventory(f"name=^/{allocation['name']}$", env, 20)
+            and port in available_ports(set()), "Docker inventory or loopback port still shows an allocation")
+    allocation["creation"] = "absent"
+    allocation["operator_confirmed_drained"] = time.time()
+    save(run / "state.json", row)
 
 
 def reconcile(state, own, deadline=None):
@@ -3567,7 +3609,10 @@ def main(argv):
     parser.add_argument("--cold", action="store_true", help="prepare fresh inputs without deleting the cache")
     parser.add_argument("--deep", action="store_true", help="request the project's deep verification")
     parser.add_argument("--recover", action="store_true", help="reconcile abandoned executions without starting one")
+    parser.add_argument("--confirm-drained-absent", metavar="GENERATION:PORT",
+                        help="with --recover, certify the old Docker request cannot still complete")
     args = parser.parse_args(argv)
+    require(args.recover or args.confirm_drained_absent is None, "absence confirmation requires --recover")
     require(1 <= args.wait <= 1800 and 1 <= args.timeout <= 7200 and 0 <= args.seed <= 1_000_000,
             "invalid wait, execution timeout or seed")
     require(bool(args.adapter) != args.recover, "select an adapter or --recover")
@@ -3581,6 +3626,8 @@ def main(argv):
     require("," not in str(state), "verification state path contains a Docker mount delimiter")
     if args.recover:
         with lock(state / "admission.lock"):
+            if args.confirm_drained_absent is not None:
+                confirm_drained_absent(state, args.confirm_drained_absent)
             active = reconcile(state, None)
             require(not any(row.get("cleanup") == "quarantined" for row in active),
                     "owned resources remain quarantined")
