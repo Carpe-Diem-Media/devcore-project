@@ -1,6 +1,12 @@
 # Changelog
 
-## 1.3.0, unreleased
+## 1.3.1, unreleased
+
+- Reap exited adopted children during active verification phases while retaining
+  each direct adapter's exit status. Proof adapters can confirm the disappearance
+  of a terminated process group before finishing.
+
+## 1.3.0, released 2026-12-03
 
 - Add opt-in native BEAM verification with a versioned project adapter, conservative
   cross-worktree admission, and execution-owned PostgreSQL.
