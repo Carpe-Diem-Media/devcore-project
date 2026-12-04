@@ -47,6 +47,9 @@ Commands:
   slots manifest|enable|disable|status|acquire|run|release|retain|recover|verify
       Opt-in managed NewYou slots. See slots --help and docs/managed-slots.md.
 
+  campaign manifest --image-id DIGEST --devcore-source SHA --project-source SHA --expires-at UNIX
+      Print a proposed retained campaign manifest; no resources are created.
+
   verify --adapter PATH [options] | verify --recover
       Opt-in isolated local verification. See verify --help.
 
@@ -2655,12 +2658,14 @@ DEVCORE_SLOTS_PYTHON
 }
 
 verify_main() {
-  exec python3 - "$@" <<'DEVCORE_VERIFY_PYTHON'
+  local verifier_executable
+  verifier_executable="$(realpath -- "${BASH_SOURCE[0]}")" || return 1
+  exec python3 - "$verifier_executable" "$@" <<'DEVCORE_VERIFY_PYTHON'
 # DEVCORE_VERIFY_PYTHON_BEGIN
 """Opt-in Linux verification engine. The adapter owns every application verdict."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import ctypes
 import errno
 import fcntl
@@ -2672,6 +2677,7 @@ import platform
 import pwd
 import re
 import shutil
+import secrets
 import signal
 import socket
 import stat
@@ -2707,6 +2713,76 @@ def checkpoint():
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def campaign_transition(row, target, authorization=False):
+    transitions = {
+        "requested": {"authorized", "quarantined"},
+        "authorized": {"preparing", "quarantined"},
+        "preparing": {"ready", "quarantined"},
+        "ready": {"in_use", "cleanup_requested", "quarantined"},
+        "in_use": {"retained", "quarantined"},
+        "retained": {"in_use", "cleanup_requested", "quarantined"},
+        "cleanup_requested": {"released", "quarantined"},
+        "released": set(), "quarantined": set(),
+    }
+    require(target in transitions.get(row.get("state"), set()), "invalid campaign transition")
+    require(target not in {"cleanup_requested", "released"} or authorization,
+            "campaign cleanup requires separate authorization")
+    row["state"] = target
+
+
+def campaign_check_manifest(manifest, now):
+    allocation = manifest.get("allocation_id", "")
+    require(isinstance(allocation, str) and re.fullmatch(r"[0-9a-f]{32}", allocation), "invalid allocation identity")
+    require(isinstance(manifest.get("generation"), str) and re.fullmatch(r"[0-9a-f]{32}", manifest["generation"]), "invalid generation")
+    require(isinstance(manifest.get("admin_file"), str) and Path(manifest["admin_file"]).is_absolute() and
+            ".." not in Path(manifest["admin_file"]).parts, "invalid private secret path")
+    require(isinstance(manifest.get("container_id"), str) and re.fullmatch(r"[0-9a-f]{64}", manifest["container_id"]), "invalid container identity")
+    require(isinstance(manifest.get("image_id"), str) and re.fullmatch(r"sha256:[0-9a-f]{64}", manifest["image_id"]), "invalid image identity")
+    require(manifest.get("volume_name") == "devcore-campaign-" + allocation, "invalid volume identity")
+    require(type(manifest.get("port")) is int and manifest["port"] == 55438, "invalid campaign endpoint")
+    require(isinstance(manifest.get("source"), str) and re.fullmatch(r"[0-9a-f]{40}", manifest["source"]), "invalid source identity")
+    require(isinstance(manifest.get("authorization_id"), str) and bool(manifest["authorization_id"]), "missing authorization identity")
+    require(type(manifest.get("expires_at")) is int and manifest["expires_at"] > now, "campaign authorization expired")
+    require(manifest.get("expected_owner") == "devcore_campaign_admin" and
+            manifest.get("database") == "new_you_campaign" and
+            manifest.get("runtime_role") == "new_you_campaign_app" and
+            manifest.get("marker") == "newyou-campaign:" + allocation, "invalid PostgreSQL identity")
+
+
+def campaign_verify_ownership(info, volume, row):
+    labels = {"io.devcore.campaign.allocation": row["allocation_id"],
+              "io.devcore.campaign.generation": row["generation"]}
+    if "creation_nonce" in row:
+        labels["io.devcore.campaign.nonce"] = row["creation_nonce"]
+    require(info.get("Id") == row["container_id"] and info.get("Image") == row["image_id"], "container identity mismatch")
+    require(all((info.get("Config", {}).get("Labels") or {}).get(k) == v for k, v in labels.items()), "container label mismatch")
+    require(volume.get("Name") == row["volume_name"] and all((volume.get("Labels") or {}).get(k) == v for k, v in labels.items()), "volume identity mismatch")
+    mounts = info.get("Mounts", [])
+    require(len(mounts) == 2 and any(m.get("Type") == "volume" and m.get("Name") == row["volume_name"] and m.get("Destination") == "/var/lib/postgresql" for m in mounts) and
+            any(m.get("Type") == "bind" and m.get("Source") == row["admin_file"] and m.get("Destination") == "/run/admin-password" and m.get("RW") is False for m in mounts), "volume or secret mount mismatch")
+    ports = info.get("NetworkSettings", {}).get("Ports", {})
+    require(ports == {"5432/tcp": [{"HostIp": "127.0.0.1", "HostPort": str(row["port"])}]}, "campaign binding mismatch")
+
+
+def campaign_verify_database(observation, manifest):
+    expected = {"database": manifest.get("database"),
+                "current_user": manifest.get("runtime_role"),
+                "session_user": manifest.get("runtime_role"),
+                "owner": manifest.get("expected_owner"),
+                "marker": manifest.get("marker"), "server_version_num": 180006,
+                "memberships": [],
+                "role_flags": {"rolcanlogin": True, "rolsuper": False,
+                               "rolcreatedb": False, "rolcreaterole": False,
+                               "rolreplication": False, "rolbypassrls": False}}
+    require(all(isinstance(expected[k], str) and expected[k] for k in
+                ("database", "current_user", "owner", "marker")), "missing expected database identity")
+    flags = observation.get("role_flags") if isinstance(observation, dict) else None
+    require(isinstance(flags, dict) and all(type(v) is bool for v in flags.values()),
+            "campaign role flags are not booleans")
+    require(type(observation.get("server_version_num")) is int and observation == expected,
+            "campaign PostgreSQL identity or privileges mismatch")
 
 
 def digest(value):
@@ -2764,22 +2840,28 @@ def check_cancelled():
         raise KeyboardInterrupt
 
 
+class LockBusy(ValueError):
+    pass
+
+
 @contextmanager
-def lock(path, wait=30):
+def lock(path, wait=30, shared=False):
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         info = os.fstat(fd)
         require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
                 and info.st_nlink == 1 and info.st_mode & 0o077 == 0, "unsafe verification lock")
+        mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
         deadline = time.monotonic() + wait
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, mode | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
                 check_cancelled()
                 checkpoint()
-                require(time.monotonic() < deadline, "timed out acquiring verification lock")
+                if time.monotonic() >= deadline:
+                    raise LockBusy("timed out acquiring verification lock")
                 time.sleep(0.05)
         yield
     finally:
@@ -2858,13 +2940,16 @@ def docker_create(pid):
         return False
 
 
-def drain(generation, include_adopted=False, deadline=None):
+def drain(generation, include_adopted=False, deadline=None, supervised=()):
+    def remaining():
+        processes = list(tagged_processes(generation))
+        if include_adopted:
+            processes.extend(adopted_processes(supervised))
+        return processes
     for signum in (signal.SIGTERM, signal.SIGKILL):
         until = min(time.monotonic() + 3, deadline or float("inf"))
         while True:
-            processes = list(tagged_processes(generation))
-            if include_adopted:
-                processes.extend(adopted_processes())
+            processes = remaining()
             if not processes:
                 return True
             for identity in processes:
@@ -2872,7 +2957,7 @@ def drain(generation, include_adopted=False, deadline=None):
             if time.monotonic() >= until:
                 break
             time.sleep(0.05)
-    return not list(tagged_processes(generation)) and not (include_adopted and list(adopted_processes()))
+    return not remaining()
 
 
 def command(argv, *, cwd=None, env=None, data=None, timeout=20, allow_failure=False, on_not_started=None):
@@ -3603,8 +3688,1195 @@ def execute(state, run, row, source, args, observe):
     return history_path, units, verdict.get("durations_us")
 
 
+def campaign_manifest_digest(manifest):
+    return hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(",", ":"),
+                                     ensure_ascii=False, allow_nan=False).encode('utf-8')).hexdigest()
+
+
+def campaign_run_intent_digest(intent):
+    return campaign_manifest_digest(intent)
+
+
+def campaign_validate_run_intent(row, intent, now):
+    """Bind a proposed run to one allocation, command and bounded lifetime."""
+    fields = {'version', 'action', 'manifest_sha256', 'allocation_id', 'generation', 'argv', 'expires_at'}
+    require(isinstance(intent, dict) and set(intent) == fields and
+            type(intent['version']) is int and intent['version'] == 1 and intent['action'] == 'run',
+            'invalid campaign run intent')
+    manifest = row['manifest']
+    require(row['manifest_sha256'] == campaign_manifest_digest(manifest) and
+            intent['manifest_sha256'] == row['manifest_sha256'] and
+            intent['allocation_id'] == manifest['allocation_id'] and
+            intent['generation'] == manifest['generation'], 'run allocation mismatch')
+    argv = intent['argv']
+    require(isinstance(argv, list) and argv and all(isinstance(x, str) and x and
+            all(ord(char) >= 32 for char in x) for x in argv)
+            and Path(argv[0]).is_absolute(), 'invalid campaign command')
+    require(type(intent['expires_at']) is int and type(manifest['expires_at']) is int and
+            now < intent['expires_at'] <= manifest['expires_at'], 'invalid campaign run deadline')
+    # NewYou caps the on-disk registry at 65536 bytes. Reserve space for the
+    # actual process identities and a bounded GitHub approval reference.
+    identity = [BOOT, 2147483647, '9' * 20]
+    projected = {**row, 'state': 'in_use', 'supervisor': identity, 'worker': identity,
+                 'child': identity, 'run_intent': intent,
+                 'run_approval': {'author': 'JCSchoeman96', 'url': 'x' * 2048,
+                                  'intent_sha256': '0' * 64, 'verified_at': 9999999999}}
+    require(len((json.dumps(projected, sort_keys=True) + '\n').encode('utf-8')) <= 65536,
+            'campaign registry would exceed consumer size limit')
+
+
+def campaign_run_approval_text(intent):
+    return 'DEVCORE_CAMPAIGN_RUN_V1\nintent-sha256: ' + campaign_run_intent_digest(intent)
+
+
+def campaign_run_owner_approval(intent, reference):
+    require(isinstance(reference, str) and len(reference) <= 2048, 'invalid run approval reference')
+    match = re.fullmatch(r'https://github\.com/Carpe-Diem-Media/devcore-project/(?:pull|issues)/(\d+)#issuecomment-(\d+)', reference or '')
+    require(match is not None, 'invalid run approval reference')
+    issue, comment = match.groups()
+    result = subprocess.run(['gh', 'api', '--hostname', 'github.com',
+                             'repos/Carpe-Diem-Media/devcore-project/issues/comments/' + comment],
+                            capture_output=True, text=True, timeout=30)
+    require(result.returncode == 0, 'cannot verify owner run authorization')
+    data = json.loads(result.stdout)
+    require(isinstance(data, dict) and data.get('user', {}).get('login') == 'JCSchoeman96' and
+            data.get('html_url') == reference and data.get('issue_url') ==
+            'https://api.github.com/repos/Carpe-Diem-Media/devcore-project/issues/' + issue and
+            data.get('body') == campaign_run_approval_text(intent), 'owner run approval mismatch')
+    return {'author': 'JCSchoeman96', 'url': reference,
+            'intent_sha256': campaign_run_intent_digest(intent), 'verified_at': int(time.time())}
+
+
+def campaign_validate_proposal(manifest, now, *, allow_expired=False):
+    fields = {"version", "allocation_id", "generation", "issued_at", "expires_at",
+              "devcore_source", "devcore_root", "project_source", "project_tree", "project_root", "executable_sha256", "image_id", "container_name", "volume_name",
+              "port", "admin_file", "app_file", "expected_owner", "database", "runtime_role", "marker"}
+    require(isinstance(manifest, dict) and set(manifest) == fields and
+            type(manifest["version"]) is int and manifest["version"] == 1, "invalid campaign proposal fields")
+    require(all(all(ord(char) >= 32 for char in value) for value in manifest.values() if isinstance(value, str)),
+            "campaign proposal contains control characters")
+    allocation, generation = manifest["allocation_id"], manifest["generation"]
+    require(all(isinstance(x, str) and re.fullmatch(r"[0-9a-f]{32}", x) for x in (allocation, generation))
+            and allocation != generation,
+            "invalid campaign identity")
+    require(type(manifest["issued_at"]) is int and type(manifest["expires_at"]) is int and
+            manifest["issued_at"] < manifest["expires_at"] and
+            (allow_expired or manifest["issued_at"] <= now < manifest["expires_at"]),
+            "campaign authorization expired or not yet valid")
+    require(all(isinstance(manifest[k], str) and re.fullmatch(r"[0-9a-f]{40}", manifest[k])
+                for k in ("devcore_source", "project_source")), "invalid source identity")
+    require(isinstance(manifest["executable_sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", manifest["executable_sha256"]), "invalid executable digest")
+    require(isinstance(manifest["project_tree"], str) and re.fullmatch(r"[0-9a-f]{40}", manifest["project_tree"]), "invalid project tree")
+    for root_name in ("devcore_root", "project_root"):
+        require(isinstance(manifest[root_name], str) and Path(manifest[root_name]).is_absolute() and
+                str(Path(manifest[root_name]).resolve()) == manifest[root_name], "invalid source root")
+    require(isinstance(manifest["image_id"], str) and re.fullmatch(r"sha256:[0-9a-f]{64}", manifest["image_id"]),
+            "invalid image identity")
+    state = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve() / ".local/state/devcore-verification-v1"
+    secrets = state / ("campaign-secrets-" + allocation)
+    require(manifest["container_name"] == "devcore-campaign-" + generation and
+            manifest["volume_name"] == "devcore-campaign-" + allocation and
+            type(manifest["port"]) is int and manifest["port"] == 55438 and
+            manifest["admin_file"] == str(secrets / "admin-password") and
+            manifest["app_file"] == str(secrets / "app-password") and
+            manifest["expected_owner"] == "devcore_campaign_admin" and
+            manifest["database"] == "new_you_campaign" and
+            manifest["runtime_role"] == "new_you_campaign_app" and
+            manifest["marker"] == "newyou-campaign:" + allocation, "invalid campaign resource identity")
+
+
+def campaign_approval_text(manifest):
+    return "DEVCORE_CAMPAIGN_APPROVAL_V1\naction: create\nmanifest-sha256: " + campaign_manifest_digest(manifest)
+
+
+def campaign_owner_approval(manifest, reference):
+    match = re.fullmatch(r"https://github\.com/Carpe-Diem-Media/devcore-project/(?:pull|issues)/(\d+)#issuecomment-(\d+)", reference)
+    require(match is not None, "owner authorization requires the exact GitHub approval comment URL")
+    issue, comment = match.groups()
+    result = subprocess.run(["gh", "api", "--hostname", "github.com", f"repos/Carpe-Diem-Media/devcore-project/issues/comments/{comment}"],
+                            capture_output=True, text=True, timeout=30)
+    require(result.returncode == 0, "cannot verify owner authorization with GitHub")
+    data = json.loads(result.stdout)
+    require(data.get("user", {}).get("login") == "JCSchoeman96" and
+            data.get("html_url") == reference and
+            data.get("issue_url") == f"https://api.github.com/repos/Carpe-Diem-Media/devcore-project/issues/{issue}" and
+            data.get("body", "").strip() == campaign_approval_text(manifest), "owner approval mismatch")
+    return {"author": "JCSchoeman96", "url": reference, "verified_at": int(time.time())}
+
+
+def campaign_private_read(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and
+                info.st_nlink == 1 and info.st_mode & 0o077 == 0, "unsafe campaign file")
+        with os.fdopen(fd, "r") as stream:
+            fd = -1
+            def unique(pairs):
+                obj = dict(pairs)
+                require(len(obj) == len(pairs), "duplicate JSON field")
+                return obj
+            return json.load(stream, object_pairs_hook=unique)
+    finally:
+        if fd != -1:
+            os.close(fd)
+
+
+def campaign_git(root, *args):
+    # Ignore caller-supplied Git repository and configuration overrides.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull})
+    result = subprocess.run(("git", "--no-replace-objects", "--no-optional-locks", "-c", "core.fsmonitor=false",
+                             "-c", "core.hooksPath=/dev/null", "-C", str(root), *args),
+                            env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
+    require(result.returncode == 0, "cannot inspect campaign source repository")
+    return result.stdout
+
+
+def campaign_source_candidate(root):
+    top = os.fsdecode(campaign_git(root, "rev-parse", "--show-toplevel")).strip()
+    require(top == str(root), "campaign source root is not a repository root")
+    # Git status trusts these index flags and can hide changed executable files.
+    entries = campaign_git(root, "ls-files", "-v", "-z").split(b"\0")
+    require(all(not item or item.startswith(b"H ") for item in entries),
+            "campaign source has unsupported Git index flags")
+    # `git status` may execute repository-configured clean filters. Hash the
+    # actual tracked bytes directly instead, and reject unsupported gitlinks.
+    require(not campaign_git(root, "ls-files", "--others", "--exclude-standard", "-z"),
+            "campaign source checkout has untracked files")
+    require(not campaign_git(root, "diff-index", "--cached", "--name-only", "-z", "HEAD", "--"),
+            "campaign index differs from committed source")
+    for entry in campaign_git(root, "ls-files", "--stage", "-z").split(b"\0"):
+        if not entry:
+            continue
+        metadata, separator, name = entry.partition(b"\t")
+        require(bool(separator), "invalid campaign index entry")
+        parts = metadata.split(b" ")
+        require(len(parts) == 3 and parts[2] == b"0" and parts[0] in (b"100644", b"100755", b"120000")
+                and re.fullmatch(rb"[0-9a-f]{40}", parts[1]), "unsupported campaign index entry")
+        relative = Path(os.fsdecode(name))
+        require(not relative.is_absolute() and '..' not in relative.parts, "invalid campaign source path")
+        path = root / relative
+        require(path.parent.resolve().is_relative_to(root), "campaign source path escapes checkout")
+        info = path.lstat()
+        if parts[0] == b"120000":
+            require(stat.S_ISLNK(info.st_mode), "campaign source type changed")
+            content = os.fsencode(os.readlink(path))
+            checksum = hashlib.sha1(b'blob ' + str(len(content)).encode() + b'\0' + content)
+        else:
+            require(stat.S_ISREG(info.st_mode) and bool(info.st_mode & 0o111) == (parts[0] == b"100755"),
+                    "campaign source type or mode changed")
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, 'rb') as stream:
+                opened = os.fstat(stream.fileno())
+                require((opened.st_dev, opened.st_ino, opened.st_size) == (info.st_dev, info.st_ino, info.st_size),
+                        "campaign source changed while opening")
+                checksum = hashlib.sha1(b'blob ' + str(opened.st_size).encode() + b'\0')
+                for block in iter(lambda: stream.read(1024 * 1024), b''):
+                    checksum.update(block)
+                require(os.fstat(stream.fileno()).st_size == opened.st_size, "campaign source changed while reading")
+        blob = checksum.hexdigest().encode()
+        require(blob == parts[1], "campaign source checkout is not clean")
+    lines = campaign_git(root, "rev-parse", "HEAD", "HEAD^{tree}").decode("ascii").splitlines()
+    require(len(lines) == 2 and all(re.fullmatch(r"[0-9a-f]{40}", item) for item in lines), "invalid source identity")
+    return {"head": lines[0], "tree": lines[1]}
+
+
+def campaign_verify_sources(manifest):
+    executable = Path(VERIFY_EXECUTABLE)
+    require(executable.is_absolute() and executable.resolve() == executable and executable.is_file(), "invalid invoked executable")
+    require(hashlib.sha256(executable.read_bytes()).hexdigest() == manifest["executable_sha256"], "executable digest differs from approved manifest")
+    devcore_root = Path(manifest["devcore_root"])
+    devcore = campaign_source_candidate(devcore_root)
+    project = campaign_source_candidate(Path(manifest["project_root"]))
+    require(devcore["head"] == manifest["devcore_source"], "DevCore source differs from approved manifest")
+    require(project["head"] == manifest["project_source"] and project["tree"] == manifest["project_tree"], "project source differs from approved manifest")
+    committed = campaign_git(devcore_root, "show", manifest["devcore_source"] + ":bin/devcore-project")
+    require(hashlib.sha256(committed).hexdigest() == manifest["executable_sha256"], "approved DevCore commit does not match invoked executable")
+
+
+def campaign_verify_binding(manifest):
+    """Require the exact committed marker; this alone does not attest the guard."""
+    def unique(pairs):
+        value = dict(pairs)
+        require(len(value) == len(pairs), "duplicate campaign binding field")
+        return value
+    raw = campaign_git(Path(manifest["project_root"]), "show",
+                       manifest["project_source"] + ":.devcore/campaign-binding.json")
+    try:
+        binding = json.loads(raw, object_pairs_hook=unique)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ValueError("invalid campaign binding") from None
+    require(binding == {"contract": "newyou-retained-campaign-v1"},
+            "campaign binding does not match the supported contract")
+
+
+class CampaignProcessSupervisor:
+    """Standalone supervisor for cooperating tools; this does not establish a client fence.
+
+    A dedicated subreaper owns only this launch's descendants. Supervisor loss
+    and any uncertain drain must leave the campaign quarantined by its caller.
+    """
+    _worker = r'''
+import ctypes,json,os,select,signal,subprocess,sys,time
+control,status,config,deadline,monotonic_deadline,generation = int(sys.argv[1]),int(sys.argv[2]),int(sys.argv[3]),float(sys.argv[4]),float(sys.argv[5]),sys.argv[6]
+with os.fdopen(config) as stream: argv,env,cwd=json.load(stream)
+def report(value):
+    os.write(status,(json.dumps(value)+'\n').encode())
+def stat(pid):
+    try:
+        fields=open('/proc/%d/stat'%pid).read().rsplit(')',1)[1].split()
+        return (int(fields[1]),fields[19],fields[0])
+    except (FileNotFoundError,ProcessLookupError): return None
+
+def children(pid):
+    result=set()
+    try:
+        tasks=os.listdir('/proc/%d/task'%pid)
+    except (FileNotFoundError,ProcessLookupError): return result
+    for tid in tasks:
+        try:
+            with open('/proc/%d/task/%s/children'%(pid,tid)) as stream:
+                result.update(int(value) for value in stream.read().split())
+        except (FileNotFoundError,ProcessLookupError):
+            continue
+    return result
+
+def owned():
+    result={}; pending=children(os.getpid())
+    while pending:
+        pid=pending.pop()
+        if pid in result: continue
+        value=stat(pid)
+        if value is None: continue
+        result[pid]=value
+        pending.update(children(pid) - result.keys())
+    return result
+def terminate(sig):
+    for pid, snapshot in owned().items():
+        try:
+            fd=os.pidfd_open(pid)
+            try:
+                current=stat(pid)
+                if current and current[1]==snapshot[1] and pid in owned():
+                    signal.pidfd_send_signal(fd,sig)
+            finally: os.close(fd)
+        except ProcessLookupError: pass
+        except OSError: return False
+    return True
+try:
+    if ctypes.CDLL(None,use_errno=True).prctl(36,1,0,0,0)!=0: raise RuntimeError('subreaper unavailable')
+    fd=os.pidfd_open(os.getpid()); signal.pidfd_send_signal(fd,0); os.close(fd)
+    read_gate,write_gate=os.pipe()
+    launcher="import os,sys; f=int(sys.argv[1]); v=os.read(f,1); os.close(f); sys.exit(125) if v!=b'1' else None; os.execvpe(sys.argv[2],sys.argv[2:],os.environ)"
+    env['DEVCORE_VERIFY_GENERATION']=generation
+    child=subprocess.Popen([sys.executable,'-c',launcher,str(read_gate),*argv],cwd=cwd,env=env,pass_fds=(read_gate,))
+    os.close(read_gate)
+    birth=stat(child.pid)
+    if not birth: raise RuntimeError('child identity unavailable')
+    report({'ready':child.pid,'start':birth[1]})
+    remaining=max(0,min(deadline-time.time(),monotonic_deadline-time.monotonic()))
+    ready,_,_=select.select([control],[],[],remaining)
+    admission=os.read(control,1) if ready else b''
+    if admission==b'1' and time.time()<deadline and time.monotonic()<monotonic_deadline: os.write(write_gate,b'1')
+    os.close(write_gate)
+    exitcode=None; stopping=admission!=b'1'; stop_at=time.monotonic() if stopping else None; safe=True
+    background=False; interrupted=stopping
+    while True:
+        no_children=False
+        while True:
+            try: pid,st=os.waitpid(-1,os.WNOHANG)
+            except ChildProcessError: no_children=True; break
+            if not pid: break
+            if pid==child.pid: exitcode=os.waitstatus_to_exitcode(st)
+        alive=owned()
+        if time.time()>=deadline or time.monotonic()>=monotonic_deadline:
+            stopping=True; interrupted=True
+        ready,_,_=select.select([control],[],[],0)
+        if ready and os.read(control,1)!=b'1': stopping=True; interrupted=True
+        if no_children and not alive: break
+        if exitcode is not None and not stopping and (alive or not no_children):
+            background=True; stopping=True
+        ready,_,_=select.select([control],[],[],0.05)
+        if ready and os.read(control,1)!=b'1': stopping=True; interrupted=True
+        if stopping:
+            if stop_at is None: stop_at=time.monotonic()
+            safe=terminate(signal.SIGKILL if time.monotonic()-stop_at>=0.5 else signal.SIGTERM) and safe
+            if time.monotonic()-stop_at>=3: break
+    report({'exit':-signal.SIGTERM if interrupted else (exitcode if exitcode is not None else -1),'drained':safe and not background and no_children and not owned()})
+except BaseException as error:
+    try: report({'error':str(error)})
+    except OSError: pass
+    sys.exit(1)
+'''
+
+    def __init__(self, generation):
+        require(isinstance(generation, str) and re.fullmatch(r'[0-9a-f]{32}', generation),
+                'invalid supervisor generation')
+        self.generation = generation
+        self._active = None
+        self._signal_handlers = {}
+        self._cancel_requested = False
+
+    def _restore_signals(self):
+        for number, handler in self._signal_handlers.items():
+            signal.signal(number, handler)
+        self._signal_handlers = {}
+
+    def _cancel_signal(self, number, frame):
+        cancelled(number, frame)
+        self._cancel_requested = True
+
+    def launch_guarded(self, argv, env, cwd, deadline, guard):
+        import select
+        require(self._active is None and isinstance(argv, list) and bool(argv) and
+                all(isinstance(v, str) and v for v in argv) and isinstance(env, dict) and
+                callable(guard) and isinstance(deadline, (int, float)) and time.time() < deadline,
+                'invalid guarded launch')
+        require(hasattr(os, 'pidfd_open') and hasattr(signal, 'pidfd_send_signal'), 'pidfd unavailable')
+        monotonic_deadline = time.monotonic() + max(0, deadline - time.time())
+        control_read, control_write = os.pipe()
+        status_read, status_write = os.pipe()
+        config_read, config_write = os.pipe()
+        worker = None
+        self._cancel_requested = False
+        try:
+            for number in (signal.SIGINT, signal.SIGTERM):
+                self._signal_handlers[number] = signal.getsignal(number)
+                signal.signal(number, self._cancel_signal)
+            worker = subprocess.Popen([sys.executable, '-c', self._worker, str(control_read), str(status_write),
+                                       str(config_read), str(deadline), str(monotonic_deadline), self.generation],
+                                      pass_fds=(control_read, status_write, config_read), start_new_session=True)
+            os.close(config_read); config_read = -1
+            with os.fdopen(config_write, 'w') as stream:
+                config_write = -1
+                json.dump([argv, env, str(cwd)], stream)
+            os.close(control_read); control_read = -1
+            os.close(status_write); status_write = -1
+            ready, _, _ = select.select([status_read], [], [], max(0, min(deadline-time.time(), monotonic_deadline-time.monotonic())))
+            require(bool(ready), 'supervisor startup timed out')
+            line = b''
+            while not line.endswith(b'\n') and len(line) < 8192:
+                data = os.read(status_read, 1)
+                require(bool(data), 'supervisor startup failed')
+                line += data
+            message = json.loads(line)
+            require('ready' in message, 'supervisor startup failed')
+            worker_identity = process_identity(worker.pid)
+            child_identity = process_identity(message['ready'])
+            require(worker_identity and child_identity == [BOOT, message['ready'], message['start']],
+                    'supervisor identity uncertain')
+            guard(worker_identity, child_identity, self.generation)
+            require(not self._cancel_requested and time.time() < deadline and time.monotonic() < monotonic_deadline and process_identity(worker.pid) == worker_identity and
+                    process_identity(message['ready']) == child_identity, 'supervisor admission expired or changed')
+            os.write(control_write, b'1')
+            self._active = (worker, control_write, status_read, child_identity, monotonic_deadline)
+            control_write = status_read = -1
+            return child_identity, worker
+        except BaseException:
+            self._restore_signals()
+            if control_write != -1:
+                os.close(control_write); control_write = -1
+            if worker:
+                try: worker.wait(timeout=4)
+                except subprocess.TimeoutExpired: pass
+            raise
+        finally:
+            for fd in (control_read, control_write, status_read, status_write, config_read, config_write):
+                if fd != -1: os.close(fd)
+
+    def cancel(self):
+        require(self._active is not None, 'no active supervisor')
+        self._cancel_requested = True
+        os.write(self._active[1], b'0')
+
+    def wait_guarded(self, child, watchdog, deadline):
+        import select
+        require(self._active is not None and self._active[0] is watchdog and self._active[3] == child, 'unknown supervisor')
+        worker, control, status, _, monotonic_deadline = self._active
+        try:
+            wait_until = time.monotonic() + max(0, min(deadline-time.time(), monotonic_deadline-time.monotonic())) + 4
+            sent_cancel = False
+            while True:
+                if self._cancel_requested and not sent_cancel:
+                    os.write(control, b'0')
+                    sent_cancel = True
+                remaining = wait_until - time.monotonic()
+                if remaining <= 0: return (-1, False)
+                ready, _, _ = select.select([status], [], [], min(0.1, remaining))
+                if ready: break
+            line = b''
+            while not line.endswith(b'\n') and len(line) < 8192:
+                data = os.read(status, 1)
+                if not data: break
+                line += data
+            result = json.loads(line)
+            worker.wait(timeout=1)
+            return ((-signal.SIGTERM if self._cancel_requested else result.get('exit', -1)), result.get('drained') is True and worker.returncode == 0)
+        except (ValueError, OSError, subprocess.TimeoutExpired):
+            return (-1, False)
+        finally:
+            os.close(control); os.close(status); self._active = None
+            self._restore_signals()
+            try: worker.wait(timeout=1)
+            except subprocess.TimeoutExpired: pass
+
+
+def campaign_run_environment(row, manifest_path):
+    """Pass only the campaign contract; credentials stay in their private file."""
+    manifest = row["manifest"]
+    return {"DEVCORE_CAMPAIGN_MANIFEST_PATH": str(manifest_path),
+            "DEVCORE_CAMPAIGN_MANIFEST_SHA256": row["manifest_sha256"],
+            "DEVCORE_CAMPAIGN_PASSWORD_FILE": manifest["app_file"],
+            "DEVCORE_CAMPAIGN_AUTHORIZATION_ID": row["approval"]["url"],
+            TOKEN: manifest["generation"]}
+
+
+def campaign_provision_preflight(manifest):
+    # A synthetic test proved this exact image, daemon and host UID can read the
+    # host-owned mode-0600 password bind. Other contexts need their own evidence.
+    tested_image = "sha256:77f585114c32fbca283dc835b0596f4e52b51b4c6662d7810b2f4084f60a1873"
+    tested_daemon = "79b0bcce-8563-4f9d-aa70-3cf49f74956e"
+    require(manifest["image_id"] == tested_image and os.getuid() == 1000,
+            "campaign password mount is unverified for this image or host UID")
+    info = json.loads(command((*DOCKER, "info", "--format", "{{json .}}"), env=dict(os.environ)))
+    options = info.get("SecurityOptions") if isinstance(info, dict) else None
+    require(isinstance(options, list) and all(isinstance(item, str) and item.startswith("name=") for item in options), "Docker security configuration is unknown")
+    names = {item.split(",", 1)[0] for item in options}
+    require(info.get("ID") == tested_daemon and names == {"name=apparmor", "name=seccomp", "name=cgroupns"},
+            "campaign password mount is unverified for this Docker daemon or security configuration")
+
+
+def campaign_provision(state, registry_path):
+    """Provision one approved retained allocation; uncertain outcomes quarantine."""
+    with lock(state / "campaign-provision.lock"):
+        row = campaign_private_read(registry_path)
+        require(row.get("version") == 1, "invalid campaign registry")
+        if row.get("state") == "preparing":
+            row["state"] = "quarantined"
+            row["quarantine_reason"] = "interrupted provisioning"
+            save(registry_path, row)
+        require(row.get("state") == "authorized", "campaign is not authorized")
+        manifest = row.get("manifest")
+        campaign_validate_proposal(manifest, int(time.time()))
+        require(row.get("manifest_sha256") == campaign_manifest_digest(manifest), "campaign manifest changed")
+        receipt = row.get("approval")
+        require(isinstance(receipt, dict) and receipt.get("author") == "JCSchoeman96" and isinstance(receipt.get("url"), str), "campaign approval missing")
+        campaign_owner_approval(manifest, receipt["url"])
+        campaign_validate_proposal(manifest, int(time.time()))
+        campaign_verify_sources(manifest)
+        campaign_provision_preflight(manifest)
+        require(shutil.which("psql") is not None, "host psql is unavailable")
+        env = dict(os.environ)
+        env[TOKEN] = manifest["generation"]
+        row["owner"] = process_identity(os.getpid())
+        require(row["owner"] is not None, "cannot identify provisioning process")
+        row["creation_nonce"] = secrets.token_hex(32)
+        row["state"] = "preparing"
+        row["volume_creation"] = "not-submitted"
+        row["container_creation"] = "not-submitted"
+        save(registry_path, row)
+        try:
+            secret_dir = Path(manifest["admin_file"]).parent
+            os.mkdir(secret_dir, 0o700)
+            passwords = [secrets.token_hex(32), secrets.token_hex(32)]
+            require(passwords[0] != passwords[1], "secret collision")
+            for path, password in zip((manifest["admin_file"], manifest["app_file"]), passwords):
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, "w") as secret:
+                    secret.write(password + "\n")
+                    secret.flush()
+                    os.fsync(secret.fileno())
+            for directory in (secret_dir, state):
+                fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.bind(("127.0.0.1", manifest["port"]))
+            images = json.loads(command((*DOCKER, "image", "inspect", "postgres:18.6-alpine"), env=env))
+            require(len(images) == 1 and images[0].get("Id") == manifest["image_id"], "approved PostgreSQL image is unavailable")
+            require(not command((*DOCKER, "volume", "ls", "-q", "--filter", "name=^" + manifest["volume_name"] + "$"), env=env), "volume name already exists")
+            require(not command((*DOCKER, "container", "ls", "-aq", "--no-trunc", "--filter", "name=^/" + manifest["container_name"] + "$"), env=env), "container name already exists")
+            labels = ["io.devcore.campaign.allocation=" + manifest["allocation_id"],
+                      "io.devcore.campaign.generation=" + manifest["generation"],
+                      "io.devcore.campaign.nonce=" + row["creation_nonce"]]
+            row["volume_creation"] = "uncertain"
+            save(registry_path, row)
+            volume_name = command((*DOCKER, "volume", "create", "--label", labels[0], "--label", labels[1], "--label", labels[2], manifest["volume_name"]), env=env)
+            require(volume_name == manifest["volume_name"], "unexpected volume identity")
+            volumes = json.loads(command((*DOCKER, "volume", "inspect", volume_name), env=env))
+            require(len(volumes) == 1 and volumes[0].get("Name") == volume_name and
+                    all((volumes[0].get("Labels") or {}).get(k) == v for k, v in
+                        (label.split("=", 1) for label in labels)), "volume ownership mismatch")
+            row["volume_creation"] = "verified"
+            row["container_creation"] = "uncertain"
+            save(registry_path, row)
+            identifier = command((*DOCKER, "create", "--pull", "never", "--name", manifest["container_name"],
+                                  "--label", labels[0], "--label", labels[1], "--label", labels[2], "--publish", "127.0.0.1:55438:5432",
+                                  "--mount", "type=volume,src=" + volume_name + ",dst=/var/lib/postgresql",
+                                  "--mount", "type=bind,src=" + manifest["admin_file"] + ",dst=/run/admin-password,readonly",
+                                  "--env", "POSTGRES_USER=" + manifest["expected_owner"],
+                                  "--env", "POSTGRES_PASSWORD_FILE=/run/admin-password", manifest["image_id"]), env=env)
+            require(re.fullmatch(r"[0-9a-f]{64}", identifier) is not None, "invalid container identity")
+            row["container_id"] = identifier
+            save(registry_path, row)
+            command((*DOCKER, "start", identifier), env=env)
+            containers = json.loads(command((*DOCKER, "container", "inspect", identifier), env=env))
+            volumes = json.loads(command((*DOCKER, "volume", "inspect", volume_name), env=env))
+            require(len(containers) == len(volumes) == 1, "unexpected ownership inspection")
+            campaign_verify_ownership(containers[0], volumes[0], {**manifest, "container_id": identifier, "creation_nonce": row["creation_nonce"]})
+            require(any(m.get("Type") == "volume" and m.get("Name") == volume_name and m.get("RW") is True for m in containers[0]["Mounts"]), "campaign volume is not writable")
+            require(command((*DOCKER, "port", identifier, "5432/tcp"), env=env) == "127.0.0.1:55438", "unexpected endpoint")
+            for _ in range(60):
+                if command((*DOCKER, "exec", identifier, "pg_isready", "-h", "127.0.0.1", "-q"), env=env, allow_failure=True) is not None:
+                    break
+                time.sleep(.25)
+            else:
+                raise ValueError("campaign PostgreSQL did not become ready")
+            admin, app, database, marker = (manifest[k] for k in ("expected_owner", "runtime_role", "database", "marker"))
+            sql = (f"CREATE ROLE {app} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '{passwords[1]}';\n"
+                   f"CREATE DATABASE {database} OWNER {admin};\nREVOKE ALL ON DATABASE {database}, postgres, template0, template1 FROM PUBLIC;\n"
+                   f"GRANT CONNECT ON DATABASE {database} TO {app};\nCOMMENT ON DATABASE {database} IS '{marker}';\n")
+            command((*DOCKER, "exec", "-i", "--user", "postgres", identifier, "psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-U", admin, "-d", "postgres"), env=env, data=sql)
+            sql = f"REVOKE ALL ON SCHEMA public FROM PUBLIC; GRANT USAGE, CREATE ON SCHEMA public TO {app};"
+            command((*DOCKER, "exec", "-i", "--user", "postgres", identifier, "psql", "-Xq", "-v", "ON_ERROR_STOP=1", "-U", admin, "-d", database), env=env, data=sql)
+            query = """SELECT json_build_object('database',current_database(),'current_user',current_user,'session_user',session_user,
+                'owner',owner.rolname,'marker',shobj_description(d.oid,'pg_database'),
+                'server_version_num',current_setting('server_version_num')::int,
+                'memberships',COALESCE((SELECT json_agg(parent.rolname ORDER BY parent.rolname) FROM pg_auth_members m JOIN pg_roles parent ON parent.oid=CASE WHEN m.member=app.oid THEN m.roleid ELSE m.member END WHERE m.member=app.oid OR m.roleid=app.oid),'[]'::json),
+                'role_flags',json_build_object('rolcanlogin',app.rolcanlogin,'rolsuper',app.rolsuper,'rolcreatedb',app.rolcreatedb,
+                'rolcreaterole',app.rolcreaterole,'rolreplication',app.rolreplication,'rolbypassrls',app.rolbypassrls))
+                FROM pg_database d JOIN pg_roles owner ON owner.oid=d.datdba JOIN pg_roles app ON app.rolname=current_user WHERE d.datname=current_database()"""
+            app_env = {key: env[key] for key in ("PATH", "LANG", "LC_ALL") if key in env}
+            app_env.update({"PGPASSWORD": passwords[1], "PGCONNECT_TIMEOUT": "5"})
+            observation = json.loads(command(("psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", "55438", "-U", app, "-d", database, "-c", query), env=app_env))
+            campaign_verify_database(observation, manifest)
+            privileges = command(("psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", "55438", "-U", app, "-d", database, "-c", "SELECT has_schema_privilege(current_user, 'public', 'USAGE') AND has_schema_privilege(current_user, 'public', 'CREATE')"), env=app_env)
+            require(privileges == "t", "campaign schema privileges mismatch")
+            acl_query = """SELECT NOT EXISTS (
+                SELECT 1 FROM pg_database d, LATERAL aclexplode(COALESCE(d.datacl, acldefault('d', d.datdba))) a
+                WHERE d.datname IN ('new_you_campaign', 'postgres', 'template0', 'template1')
+                  AND a.grantee = 0 AND a.privilege_type = 'CONNECT')
+                AND NOT EXISTS (SELECT 1 FROM pg_namespace n,
+                    LATERAL aclexplode(COALESCE(n.nspacl, acldefault('n', n.nspowner))) a
+                    WHERE n.nspname = 'public' AND a.grantee = 0)
+                AND NOT EXISTS (SELECT 1 FROM pg_database d WHERE d.datname IN ('postgres', 'template0', 'template1')
+                    AND has_database_privilege('new_you_campaign_app', d.oid, 'CONNECT'))
+                AND (SELECT d.datdba <> (SELECT oid FROM pg_roles WHERE rolname = 'new_you_campaign_app')
+                     FROM pg_database d WHERE d.datname = 'new_you_campaign')"""
+            acl_ok = command((*DOCKER, "exec", "--user", "postgres", identifier, "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-U", admin, "-d", database, "-c", acl_query), env=env)
+            require(acl_ok == "t", "campaign PUBLIC privileges or ownership mismatch")
+            campaign_validate_proposal(manifest, int(time.time()))
+            campaign_verify_sources(manifest)
+            row["container_creation"] = "verified"
+            row["state"] = "ready"
+            save(registry_path, row)
+        except BaseException:
+            row["state"] = "quarantined"
+            save(registry_path, row)
+            raise
+        return {"state": "ready", "allocation_id": manifest["allocation_id"], "container_id": identifier}
+
+
+def campaign_cleanup_canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
+
+
+def campaign_cleanup_intent(row):
+    m = row['manifest']
+    require(row.get('state') in ('ready', 'retained'), 'campaign not eligible for cleanup')
+    require(row.get('manifest_sha256') == hashlib.sha256(campaign_cleanup_canonical(m).encode()).hexdigest(), 'manifest changed')
+    require(re.fullmatch(r'[0-9a-f]{64}', row.get('container_id', '')) is not None, 'invalid container id')
+    require(re.fullmatch(r'[0-9a-f]{64}', row.get('creation_nonce', '')) is not None, 'invalid creation nonce')
+    require(re.fullmatch(r'[0-9a-f]{32}', m['allocation_id']) is not None and
+            re.fullmatch(r'[0-9a-f]{32}', m['generation']) is not None, 'invalid allocation identity')
+    require(m['volume_name'] == 'devcore-campaign-' + m['allocation_id'] and
+            m['expected_owner'] == 'devcore_campaign_admin' and m['runtime_role'] == 'new_you_campaign_app' and
+            m['database'] == 'new_you_campaign' and m['marker'] == 'newyou-campaign:' + m['allocation_id'], 'invalid database identity')
+    return {'version': 1, 'manifest_sha256': row['manifest_sha256'],
+            'allocation_id': m['allocation_id'], 'generation': m['generation'],
+            'container_id': row['container_id'], 'image_id': m['image_id'],
+            'volume_name': m['volume_name'], 'creation_nonce': row['creation_nonce'],
+            'database': m['database'], 'owner': m['expected_owner'],
+            'runtime_role': m['runtime_role'], 'marker': m['marker']}
+
+
+def campaign_cleanup_digest(intent):
+    return hashlib.sha256(campaign_cleanup_canonical(intent).encode()).hexdigest()
+
+
+def campaign_cleanup_approval_text(intent):
+    return 'DEVCORE_CAMPAIGN_CLEANUP_V1\nintent-sha256: ' + campaign_cleanup_digest(intent)
+
+
+def campaign_cleanup_verify_github(intent, reference, run):
+    """run(argv) must execute with no shell and raise for nonzero/timeout."""
+    match = re.fullmatch(r'https://github\.com/Carpe-Diem-Media/devcore-project/(?:pull|issues)/(\d+)#issuecomment-(\d+)', reference or '')
+    require(match is not None, 'invalid owner approval reference')
+    issue, comment = match.groups()
+    data = json.loads(run(['gh', 'api', '--hostname', 'github.com', 'repos/Carpe-Diem-Media/devcore-project/issues/comments/' + comment]))
+    require(isinstance(data, dict) and data.get('user', {}).get('login') == 'JCSchoeman96' and
+            data.get('html_url') == reference and data.get('issue_url') ==
+            'https://api.github.com/repos/Carpe-Diem-Media/devcore-project/issues/' + issue and
+            data.get('body') == campaign_cleanup_approval_text(intent), 'owner cleanup approval mismatch')
+    return {'author': 'JCSchoeman96', 'url': reference, 'intent_sha256': campaign_cleanup_digest(intent)}
+
+
+def campaign_bounded(argv, input=None):
+    """Run one argv without a shell. Nonzero exit and timeout raise without output."""
+    result = subprocess.run(argv, input=input, capture_output=True, text=True, timeout=60)
+    if result.returncode != 0:
+        raise subprocess.SubprocessError("campaign command failed")
+    return result.stdout
+
+
+def campaign_inspect(run, kind, value):
+    result = json.loads(run([*DOCKER, kind, 'inspect', value]))
+    require(isinstance(result, list) and len(result) == 1 and isinstance(result[0], dict), 'ambiguous inspection')
+    return result[0]
+
+
+def campaign_labels_match(labels, intent):
+    return all(labels.get("io.devcore.campaign." + key) == intent[name] for key, name in
+               [('allocation', 'allocation_id'), ('generation', 'generation'), ('nonce', 'creation_nonce')])
+
+
+def campaign_check_container(run, intent, manifest):
+    info = campaign_inspect(run, 'container', intent['container_id'])
+    require(info.get('Id') == intent['container_id'] and info.get('Image') == intent['image_id'] and
+            campaign_labels_match(info.get('Config', {}).get('Labels') or {}, intent), 'container identity mismatch')
+    mounts = info.get('Mounts')
+    require(isinstance(mounts, list) and len(mounts) == 2 and
+            any(x.get('Type') == 'volume' and x.get('Name') == intent['volume_name'] and x.get('Destination') == '/var/lib/postgresql' and x.get('RW') is True for x in mounts) and
+            any(x.get('Type') == 'bind' and x.get('Source') == manifest['admin_file'] and x.get('Destination') == '/run/admin-password' and x.get('RW') is False for x in mounts) and
+            info.get('NetworkSettings', {}).get('Ports') == {'5432/tcp': [{'HostIp': '127.0.0.1', 'HostPort': str(manifest['port'])}]}, 'container mount or endpoint mismatch')
+
+
+def campaign_check_volume(run, intent):
+    info = campaign_inspect(run, 'volume', intent['volume_name'])
+    require(info.get('Name') == intent['volume_name'] and campaign_labels_match(info.get('Labels') or {}, intent),
+            'volume identity mismatch')
+
+
+def campaign_sql(run, intent, query):
+    return run([*DOCKER, 'exec', '-i', '--user', 'postgres', intent['container_id'], 'psql', '-XAt',
+                '-v', 'ON_ERROR_STOP=1', '-U', 'devcore_campaign_admin', '-d', 'postgres'], input=query)
+
+
+def campaign_check_database(run, intent):
+    query = """SELECT json_build_object('database',d.datname,'owner',owner.rolname,
+      'marker',shobj_description(d.oid,'pg_database'),'allow_connections',d.datallowconn,
+      'sessions',(SELECT count(*) FROM pg_stat_activity a WHERE a.datid=d.oid),
+      'runtime_role',app.rolname,'runtime_flags_ok',(app.rolcanlogin AND NOT
+      (app.rolsuper OR app.rolcreatedb OR app.rolcreaterole OR app.rolreplication OR app.rolbypassrls)),
+      'runtime_memberships',(SELECT count(*) FROM pg_auth_members x WHERE x.member=app.oid OR x.roleid=app.oid))
+      FROM pg_database d JOIN pg_roles owner ON owner.oid=d.datdba
+      JOIN pg_roles app ON app.rolname='new_you_campaign_app' WHERE d.datname='new_you_campaign';"""
+    obj = json.loads(campaign_sql(run, intent, query))
+    require(isinstance(obj, dict) and obj.get('database') == intent['database'] and obj.get('owner') == intent['owner'] and
+            obj.get('marker') == intent['marker'] and obj.get('runtime_role') == intent['runtime_role'] and
+            obj.get('runtime_flags_ok') is True and type(obj.get('runtime_memberships')) is int and obj['runtime_memberships'] == 0 and
+            type(obj.get('allow_connections')) is bool and type(obj.get('sessions')) is int and obj['sessions'] >= 0,
+            'database identity mismatch')
+    return obj
+
+
+def campaign_smart_shutdown(run, intent, checked_container_id, record, max_polls=30, sleep=time.sleep):
+    """Signal a checked container once and prove a clean exit, or raise.
+
+    Caller must hold the client fence, have checked the full container identity,
+    provide a durably fsyncing record callback, and quarantine on any exception.
+    The bounded runner must itself enforce a timeout on each command. This does
+    not prevent non-cooperating clients or concurrent Docker administration.
+    """
+    require(re.fullmatch(r'[0-9a-f]{64}', checked_container_id or '') is not None and
+            intent.get('container_id') == checked_container_id, 'unchecked container identity')
+    require(type(max_polls) is int and 1 <= max_polls <= 300, 'invalid shutdown polling bound')
+
+    def inspect():
+        info = campaign_inspect(run, 'container', checked_container_id)
+        state = info.get('State') or {}
+        require(info.get('Id') == checked_container_id and
+                info.get('Config', {}).get('Entrypoint') == ['docker-entrypoint.sh'] and
+                info.get('Config', {}).get('Cmd') == ['postgres'] and
+                info.get('HostConfig', {}).get('RestartPolicy', {}).get('Name') == 'no' and
+                type(info.get('RestartCount')) is int and info['RestartCount'] >= 0 and
+                state.get('Restarting') is False and state.get('OOMKilled') is False and
+                state.get('Error') == '', 'container shutdown identity or state uncertain')
+        return info, state
+
+    first, state = inspect()
+    started = state.get('StartedAt')
+    require(state.get('Running') is True and state.get('Status') == 'running' and
+            isinstance(started, str) and started not in ('', '0001-01-01T00:00:00Z'),
+            'container not running')
+    query = """SELECT count(*) FROM pg_stat_activity
+        WHERE pid <> pg_backend_pid() AND backend_type IN ('client backend', 'walsender');"""
+    count = campaign_sql(run, intent, query).strip()
+    require(count == '0', 'cluster has active clients or session count is uncertain')
+    before, state = inspect()
+    require(state.get('Running') is True and state.get('Status') == 'running' and
+            state.get('StartedAt') == started and before['RestartCount'] == first['RestartCount'],
+            'container changed before shutdown')
+    record('smart_shutdown_submitted')
+    run([*DOCKER, 'kill', '--signal', 'SIGTERM', checked_container_id])
+    for index in range(max_polls):
+        info, state = inspect()
+        require(state.get('StartedAt') == started and info['RestartCount'] == first['RestartCount'],
+                'container restarted during shutdown')
+        if state.get('Running') is False:
+            finished = state.get('FinishedAt')
+            require(state.get('Status') == 'exited' and type(state.get('ExitCode')) is int and
+                    state['ExitCode'] == 0 and isinstance(finished, str) and
+                    finished not in ('', '0001-01-01T00:00:00Z'), 'clean shutdown not proven')
+            return {'container_id': checked_container_id, 'started_at': started, 'finished_at': finished}
+        require(state.get('Running') is True and state.get('Status') == 'running', 'shutdown state uncertain')
+        if index + 1 < max_polls:
+            sleep(1)
+    raise TimeoutError('smart shutdown not proven within polling bound')
+
+
+def campaign_cleanup_resources(row, reference, run, save, client_fence):
+    """Caller holds campaign-provision.lock. save persists and fsyncs registry.
+
+    client_fence(intent) represents the held campaign lock for cooperating tools.
+    Process and database checks independently establish absence at inspection.
+    run(argv, input=None) uses bounded subprocess calls and raises on failure.
+    """
+    previous_state = row['state']
+    intent = campaign_cleanup_intent(row)
+    receipt = campaign_cleanup_verify_github(intent, reference, run)
+    # Record before acquiring fence, so a crash at any later boundary quarantines.
+    row.update(state='cleanup_requested', cleanup_intent=intent,
+               cleanup_intent_sha256=campaign_cleanup_digest(intent), cleanup_approval=receipt,
+               cleanup_step='intent_recorded')
+    save(row)
+    def step(value):
+        require(campaign_cleanup_digest(row['cleanup_intent']) == row['cleanup_intent_sha256'], 'cleanup intent changed')
+        row['cleanup_step'] = value
+        save(row)
+    def container():
+        campaign_check_container(run, intent, row['manifest'])
+    def volume():
+        campaign_check_volume(run, intent)
+    def pg_observation():
+        return campaign_check_database(run, intent)
+    def stopped_container(shutdown):
+        info = campaign_inspect(run, 'container', intent['container_id'])
+        mounts = info.get('Mounts')
+        state = info.get('State') or {}
+        require(info.get('Id') == intent['container_id'] and info.get('Image') == intent['image_id'] and
+                campaign_labels_match(info.get('Config', {}).get('Labels') or {}, intent) and
+                isinstance(mounts, list) and len(mounts) == 2 and
+                any(m.get('Type') == 'volume' and m.get('Name') == intent['volume_name'] and
+                    m.get('Destination') == '/var/lib/postgresql' and m.get('RW') is True for m in mounts) and
+                any(m.get('Type') == 'bind' and m.get('Source') == row['manifest']['admin_file'] and
+                    m.get('Destination') == '/run/admin-password' and m.get('RW') is False for m in mounts) and
+                state.get('Running') is False and state.get('Status') == 'exited' and
+                state.get('StartedAt') == shutdown['started_at'] and
+                state.get('FinishedAt') == shutdown['finished_at'] and
+                state.get('Restarting') is False and state.get('OOMKilled') is False and
+                type(state.get('ExitCode')) is int and state['ExitCode'] == 0 and state.get('Error') == '',
+                'stopped container identity mismatch')
+    try:
+        with client_fence(intent) as proof:
+            identity = row.get('supervisor' if previous_state == 'retained' else 'owner')
+            require(campaign_process_identity_valid(identity), 'missing campaign process identity')
+            require(not campaign_process_identity_live(identity), 'campaign process is still live')
+            if previous_state == 'ready' and row.get('supervisor') is not None:
+                require(campaign_process_identity_valid(row['supervisor']) and
+                        not campaign_process_identity_live(row['supervisor']), 'campaign supervisor is still live or unknown')
+            require(not list(tagged_processes(intent['generation'])), 'campaign tagged processes remain')
+            require(proof == {'allocation_id': intent['allocation_id'], 'generation': intent['generation'],
+                              'fence': 'held'}, 'campaign lock not held')
+            container()
+            volume()
+            pg = pg_observation()
+            require(pg['sessions'] == 0 and pg['allow_connections'] is True,
+                    'database has active sessions or is not accepting connections')
+            container()
+            volume()
+            shutdown = campaign_smart_shutdown(run, intent, intent['container_id'], step)
+            step('container_removal_submitted')
+            stopped_container(shutdown)
+            run([*DOCKER, 'rm', intent['container_id']])
+            remaining = run([*DOCKER, 'container', 'ls', '-aq', '--no-trunc', '--filter', 'id=' + intent['container_id']]).splitlines()
+            require(not remaining, 'container absence unverified')
+            step('volume_removal_submitted')
+            volume()  # Last resource inspection before removal, including nonce.
+            run([*DOCKER, 'volume', 'rm', intent['volume_name']])
+            remaining = run([*DOCKER, 'volume', 'ls', '-q', '--filter', 'name=^' + intent['volume_name'] + '$']).splitlines()
+            require(not remaining, 'volume absence unverified')
+            step('verified_absent')
+            row['state'] = 'released'
+            save(row)
+    except BaseException:
+        row['state'] = 'quarantined'
+        row['quarantine_reason'] = 'cleanup interrupted or uncertain'
+        save(row)
+        raise
+    return {'state': row['state'], 'allocation_id': intent['allocation_id'],
+            'generation': intent['generation'], 'container_id': intent['container_id']}
+
+
+def campaign_process_identity_valid(identity):
+    return (isinstance(identity, list) and len(identity) == 3 and
+            isinstance(identity[0], str) and bool(identity[0]) and
+            type(identity[1]) is int and identity[1] > 0 and
+            isinstance(identity[2], str) and identity[2].isdigit())
+
+
+def campaign_process_identity_live(identity):
+    if identity[0] != BOOT:
+        return False
+    observed = process_identity(identity[1])
+    if observed is not None:
+        return observed == identity
+    # An unreadable /proc entry is not evidence that the recorded process died.
+    try:
+        os.kill(identity[1], 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    raise ValueError("campaign process identity uncertain")
+
+
+def campaign_quarantine_interrupted_cleanup(row, save):
+    # Caller holds the campaign lock.
+    state = row.get('state')
+    supervisor = row.get('supervisor')
+    try:
+        stale_run = (state == 'in_use' and (not campaign_process_identity_valid(supervisor) or
+                     not campaign_process_identity_live(supervisor)))
+    except (OSError, ValueError):
+        stale_run = True
+    if state == 'cleanup_requested' or stale_run:
+        row['state'] = 'quarantined'
+        row['quarantine_reason'] = 'interrupted or uncertain ' + state
+        save(row)
+
+
+def campaign_cleanup_owner_approval(intent, reference):
+    def github(argv):
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+        require(result.returncode == 0, "cannot verify owner cleanup authorization")
+        return result.stdout
+    return campaign_cleanup_verify_github(intent, reference, github)
+
+
+def campaign_cleanup(state, registry_path, reference):
+    with lock(state / "campaign-provision.lock"):
+        row = campaign_private_read(registry_path)
+        campaign_quarantine_interrupted_cleanup(row, lambda value: save(registry_path, value))
+        def fence(intent):
+            # Cooperating campaign operations hold the same exclusive lock.
+            return nullcontext({'allocation_id': intent['allocation_id'],
+                                'generation': intent['generation'], 'fence': 'held'})
+        return campaign_cleanup_resources(row, reference, campaign_bounded,
+                                          lambda value: save(registry_path, value), fence)
+
+
+def campaign_registry_validate(row):
+    require(isinstance(row, dict) and type(row.get("version")) is int and row["version"] == 1,
+            "invalid campaign registry")
+    require(row.get("state") in {"requested", "authorized", "preparing", "ready", "in_use",
+                                  "retained", "cleanup_requested", "released", "quarantined"},
+            "invalid campaign state")
+    manifest = row.get("manifest")
+    campaign_validate_proposal(manifest, int(time.time()), allow_expired=True)
+    require(row.get("manifest_sha256") == campaign_manifest_digest(manifest), "campaign manifest changed")
+    return manifest
+
+
+def campaign_status(state, registry_path):
+    # Atomic registry replacement permits a read without creating a lock file.
+    row = campaign_private_read(registry_path)
+    manifest = campaign_registry_validate(row)
+    return {"state": row["state"], "allocation_id": manifest["allocation_id"],
+            "generation": manifest["generation"], "expires_at": manifest["expires_at"],
+            "expired": int(time.time()) >= manifest["expires_at"],
+            "volume_creation": row.get("volume_creation"),
+            "container_creation": row.get("container_creation"),
+            "quarantine_reason": row.get("quarantine_reason"),
+            "recovery": row.get("recovery")}
+
+
+def campaign_recover(state, registry_path):
+    # Never infer that an unobserved process or resource is absent. No Docker calls.
+    with lock(state / "campaign-provision.lock"):
+        row = campaign_private_read(registry_path)
+        manifest = campaign_registry_validate(row)
+        previous = row["state"]
+        if previous not in {"preparing", "in_use", "cleanup_requested"}:
+            return {"state": previous, "changed": False}
+        owner = row.get("owner" if previous == "preparing" else "supervisor")
+        valid_owner = campaign_process_identity_valid(owner)
+        live = None
+        if valid_owner:
+            try:
+                live = campaign_process_identity_live(owner)
+            except (OSError, ValueError, IndexError):
+                pass
+        evidence = {"previous_state": previous, "recorded_owner": owner,
+                    "owner_identity_valid": valid_owner, "owner_live": live,
+                    "volume_creation": row.get("volume_creation"),
+                    "container_creation": row.get("container_creation"),
+                    "observed_at": int(time.time()), "tagged_processes": [],
+                    "scan_status": "observed_only"}
+        try:
+            evidence["tagged_processes"] = list(tagged_processes(manifest["generation"]))
+        except (OSError, ValueError, IndexError):
+            evidence["scan_status"] = "unavailable"
+        if previous != "cleanup_requested" and live:
+            return {"state": previous, "changed": False, "owner_live": True, "recovery": evidence}
+        row["recovery"] = evidence
+        row["state"] = "quarantined"
+        row["quarantine_reason"] = "interrupted or uncertain " + previous
+        save(registry_path, row)
+        return {"state": "quarantined", "changed": True, "recovery": evidence}
+
+
+def campaign_state_existing():
+    state = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve() / ".local/state/devcore-verification-v1"
+    info = state.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and
+            info.st_mode & 0o077 == 0 and state.resolve() == state, "unsafe verification state directory")
+    return state
+
+
+def campaign_run(state, registry_path, intent_path, approval_reference):
+    """Run an approved cooperating command; uncertain outcomes quarantine resources."""
+    with lock(state / "campaign-provision.lock"):
+        row = campaign_private_read(registry_path)
+        manifest = campaign_registry_validate(row)
+        require(row["state"] in ("ready", "retained"), "campaign is not available for run")
+        intent = campaign_private_read(intent_path)
+        campaign_validate_proposal(manifest, int(time.time()))
+        campaign_validate_run_intent(row, intent, int(time.time()))
+        receipt = row.get("approval")
+        require(isinstance(receipt, dict) and receipt.get("author") == "JCSchoeman96" and
+                isinstance(receipt.get("url"), str), "campaign approval missing")
+        campaign_owner_approval(manifest, receipt["url"])
+        run_receipt = campaign_run_owner_approval(intent, approval_reference)
+        campaign_validate_run_intent(row, intent, int(time.time()))
+        try:
+            campaign_verify_sources(manifest)
+            campaign_verify_binding(manifest)
+            identity = campaign_cleanup_intent(row)
+            env = {k: os.environ[k] for k in ("PATH", "HOME", "LANG", "LC_ALL") if k in os.environ}
+            env.update(campaign_run_environment(row, registry_path))
+            env["MIX_ENV"] = "dev"
+            def run(argv, input=None):
+                return command(tuple(argv), env=env, data=input, timeout=20)
+            def check_resources():
+                campaign_check_container(run, identity, manifest)
+                campaign_check_volume(run, identity)
+                database = campaign_check_database(run, identity)
+                require(database["allow_connections"] and database["sessions"] == 0, "campaign database is not idle")
+                clients = campaign_sql(run, identity, "SELECT count(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND backend_type IN ('client backend', 'walsender');").strip()
+                require(clients == "0", "campaign PostgreSQL has active clients")
+            check_resources()
+            fd = os.open(manifest["app_file"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                info = os.fstat(fd)
+                require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and
+                        info.st_nlink == 1 and info.st_mode & 0o077 == 0 and info.st_size <= 1024,
+                        "unsafe campaign password file")
+                with os.fdopen(fd, "r") as stream:
+                    fd = -1
+                    password = stream.read().strip()
+                require(bool(password), "empty campaign password")
+            finally:
+                if fd != -1:
+                    os.close(fd)
+            app_env = dict(env, PGPASSWORD=password, PGCONNECT_TIMEOUT="5")
+            query = """SELECT json_build_object('database',current_database(),'current_user',current_user,'session_user',session_user,
+                'owner',owner.rolname,'marker',shobj_description(d.oid,'pg_database'),
+                'server_version_num',current_setting('server_version_num')::int,
+                'memberships',COALESCE((SELECT json_agg(parent.rolname ORDER BY parent.rolname) FROM pg_auth_members m JOIN pg_roles parent ON parent.oid=CASE WHEN m.member=app.oid THEN m.roleid ELSE m.member END WHERE m.member=app.oid OR m.roleid=app.oid),'[]'::json),
+                'role_flags',json_build_object('rolcanlogin',app.rolcanlogin,'rolsuper',app.rolsuper,'rolcreatedb',app.rolcreatedb,
+                'rolcreaterole',app.rolcreaterole,'rolreplication',app.rolreplication,'rolbypassrls',app.rolbypassrls))
+                FROM pg_database d JOIN pg_roles owner ON owner.oid=d.datdba JOIN pg_roles app ON app.rolname=current_user WHERE d.datname=current_database()"""
+            observation = json.loads(command(("psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1",
+                "-p", str(manifest["port"]), "-U", manifest["runtime_role"], "-d", manifest["database"], "-c", query), env=app_env))
+            campaign_verify_database(observation, manifest)
+            del app_env, password
+            database = campaign_check_database(run, identity)
+            require(database["allow_connections"] and database["sessions"] == 0, "campaign database is not idle")
+            supervisor = CampaignProcessSupervisor(manifest["generation"])
+        except BaseException:
+            row["state"] = "quarantined"
+            row["quarantine_reason"] = "campaign admission identity or resource inspection failed"
+            save(registry_path, row)
+            raise
+        def guard(worker, child, generation):
+            campaign_validate_proposal(manifest, int(time.time()))
+            campaign_validate_run_intent(row, intent, int(time.time()))
+            require(generation == manifest["generation"], "campaign generation changed")
+            owner = process_identity(os.getpid())
+            require(owner is not None, "cannot identify campaign runner")
+            row.update({"state": "in_use", "supervisor": owner, "worker": worker,
+                        "child": child, "run_intent": intent, "run_approval": run_receipt})
+            require(len((json.dumps(row, sort_keys=True) + '\n').encode('utf-8')) <= 65536,
+                    'campaign registry exceeds consumer size limit')
+            save(registry_path, row)
+            campaign_verify_sources(manifest)
+            campaign_verify_binding(manifest)
+            check_resources()
+            campaign_validate_run_intent(row, intent, int(time.time()))
+        try:
+            child, worker = supervisor.launch_guarded(intent["argv"], env, manifest["project_root"],
+                                                       intent["expires_at"], guard)
+            exit_code, drained = supervisor.wait_guarded(child, worker, intent["expires_at"])
+            require(drained and exit_code == 0, "campaign process failed or did not drain")
+            check_resources()
+            row["state"] = "retained"
+            save(registry_path, row)
+            return {"state": "retained", "exit_code": exit_code}
+        except BaseException:
+            row["state"] = "quarantined"
+            row["quarantine_reason"] = "campaign run failed or outcome uncertain"
+            save(registry_path, row)
+            raise
+
+
+def campaign_main(argv):
+    parser = argparse.ArgumentParser(prog="devcore-project campaign")
+    sub = parser.add_subparsers(dest="action", required=True)
+    manifest = sub.add_parser("manifest", help="print a proposed manifest without creating resources")
+    manifest.add_argument("--image-id", required=True)
+    manifest.add_argument("--devcore-source", required=True)
+    manifest.add_argument("--devcore-root", required=True)
+    manifest.add_argument("--project-source", required=True)
+    manifest.add_argument("--project-tree", required=True)
+    manifest.add_argument("--project-root", required=True)
+    manifest.add_argument("--executable-sha256", required=True)
+    manifest.add_argument("--expires-at", required=True, type=int)
+    approval_text = sub.add_parser("approval-text", help="print the exact owner approval text")
+    approval_text.add_argument("--manifest", required=True)
+    sub.add_parser("status", help="read campaign state without modifying it")
+    sub.add_parser("recover", help="quarantine interrupted or uncertain operations")
+    sub.add_parser("provision", help="provision the previously approved retained allocation")
+    run_intent = sub.add_parser("run-intent", help="print an intent; command arguments are recorded and must not contain secrets")
+    run_intent.add_argument("--expires-at", required=True, type=int)
+    run_intent.add_argument("command", nargs=argparse.REMAINDER)
+    run_text = sub.add_parser("run-approval-text", help="print owner approval text for a private run intent")
+    run_text.add_argument("--intent", required=True)
+    run = sub.add_parser("run", help="run an explicitly approved campaign intent")
+    run.add_argument("--intent", required=True)
+    run.add_argument("--approval", required=True)
+    sub.add_parser("cleanup-intent", help="print the exact proposed cleanup intent and approval text")
+    cleanup = sub.add_parser("cleanup", help="requires owner approval and a maintained client fence")
+    cleanup.add_argument("--approval")
+    authorize = sub.add_parser("authorize", help="record exact owner approval of a private manifest")
+    authorize.add_argument("--manifest", required=True)
+    authorize.add_argument("--approval", required=True)
+    args = parser.parse_args(argv)
+    if args.action in {"status", "recover"}:
+        state = campaign_state_existing()
+        registry = state / "campaign-registry.json"
+        result = campaign_status(state, registry) if args.action == "status" else campaign_recover(state, registry)
+        print(json.dumps(result, sort_keys=True))
+        return 0
+    if args.action in {"run-intent", "run-approval-text"}:
+        state = campaign_state_existing()
+        with lock(state / "campaign-provision.lock"):
+            row = campaign_private_read(state / "campaign-registry.json")
+            manifest = campaign_registry_validate(row)
+            require(row["state"] in ("ready", "retained"), "campaign is not available for run")
+            if args.action == "run-intent":
+                argv = args.command
+                if argv and argv[0] == "--":
+                    argv = argv[1:]
+                intent = {"version": 1, "action": "run", "manifest_sha256": row["manifest_sha256"],
+                          "allocation_id": manifest["allocation_id"], "generation": manifest["generation"],
+                          "argv": argv, "expires_at": args.expires_at}
+                campaign_validate_run_intent(row, intent, int(time.time()))
+                print(json.dumps(intent, sort_keys=True))
+            else:
+                intent = campaign_private_read(args.intent)
+                campaign_validate_run_intent(row, intent, int(time.time()))
+                print(campaign_run_approval_text(intent))
+        return 0
+    if args.action == "run":
+        state = campaign_state_existing()
+        result = campaign_run(state, state / "campaign-registry.json", args.intent, args.approval)
+        print(json.dumps(result, sort_keys=True))
+        return 0
+    if args.action in {"cleanup", "cleanup-intent"}:
+        state = private(Path(pwd.getpwuid(os.getuid()).pw_dir).resolve() / ".local/state/devcore-verification-v1")
+        registry = state / "campaign-registry.json"
+        require(registry.exists() and not registry.is_symlink(), "campaign registry missing")
+        if args.action == "cleanup":
+            require(args.approval, "cleanup approval required")
+            print(json.dumps(campaign_cleanup(state, registry, args.approval), sort_keys=True))
+        else:
+            with lock(state / "campaign-provision.lock"):
+                row = campaign_private_read(registry)
+                campaign_quarantine_interrupted_cleanup(row, lambda value: save(registry, value))
+                intent = campaign_cleanup_intent(row)
+                print(json.dumps({"intent": intent, "sha256": campaign_cleanup_digest(intent),
+                                  "approval_text": campaign_cleanup_approval_text(intent)}, sort_keys=True))
+        return 0
+    if args.action == "provision":
+        state = private(Path(pwd.getpwuid(os.getuid()).pw_dir).resolve() / ".local/state/devcore-verification-v1")
+        registry = state / "campaign-registry.json"
+        require(registry.exists() and not registry.is_symlink(), "campaign approval missing")
+        print(json.dumps(campaign_provision(state, registry), sort_keys=True))
+        return 0
+    if args.action == "approval-text":
+        proposal = campaign_private_read(args.manifest)
+        campaign_validate_proposal(proposal, int(time.time()))
+        print(campaign_approval_text(proposal))
+        return 0
+    if args.action == "authorize":
+        proposal = campaign_private_read(args.manifest)
+        campaign_validate_proposal(proposal, int(time.time()))
+        state = private(Path(pwd.getpwuid(os.getuid()).pw_dir).resolve() / ".local/state/devcore-verification-v1")
+        with lock(state / "admission.lock"):
+            registry = state / "campaign-registry.json"
+            require(not registry.exists() and not registry.is_symlink(), "campaign registry already exists")
+            receipt = campaign_owner_approval(proposal, args.approval)
+            campaign_validate_proposal(proposal, int(time.time()))
+            save(registry, {"version": 1, "state": "authorized", "manifest": proposal,
+                            "manifest_sha256": campaign_manifest_digest(proposal), "approval": receipt})
+        print("Campaign approval recorded. Provisioning requires a separate command.")
+        return 0
+    require(re.fullmatch(r"sha256:[0-9a-f]{64}", args.image_id) is not None, "invalid image identity")
+    for source in (args.devcore_source, args.project_source):
+        require(re.fullmatch(r"[0-9a-f]{40}", source) is not None, "invalid source identity")
+    require(re.fullmatch(r"[0-9a-f]{40}", args.project_tree) is not None, "invalid project tree")
+    require(re.fullmatch(r"[0-9a-f]{64}", args.executable_sha256) is not None, "invalid executable digest")
+    for root in (args.devcore_root, args.project_root):
+        require(Path(root).is_absolute() and str(Path(root).resolve()) == root, "invalid source root")
+    issued = int(time.time())
+    require(args.expires_at > issued, "campaign expiry must be in the future")
+    allocation, generation = uuid.uuid4().hex, uuid.uuid4().hex
+    state = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve() / ".local/state/devcore-verification-v1"
+    secret_dir = state / ("campaign-secrets-" + allocation)
+    proposal = {
+        "version": 1, "allocation_id": allocation, "generation": generation,
+        "issued_at": issued, "expires_at": args.expires_at,
+        "devcore_source": args.devcore_source, "devcore_root": args.devcore_root, "project_source": args.project_source,
+        "project_tree": args.project_tree, "project_root": args.project_root, "executable_sha256": args.executable_sha256,
+        "image_id": args.image_id, "container_name": "devcore-campaign-" + generation,
+        "volume_name": "devcore-campaign-" + allocation, "port": 55438,
+        "admin_file": str(secret_dir / "admin-password"),
+        "app_file": str(secret_dir / "app-password"),
+        "expected_owner": "devcore_campaign_admin", "database": "new_you_campaign",
+        "runtime_role": "new_you_campaign_app", "marker": "newyou-campaign:" + allocation,
+    }
+    print(json.dumps(proposal, sort_keys=True))
+    return 0
+
+
 def main(argv):
     global EXECUTION_CHECK
+    if argv and argv[0] == "campaign":
+        return campaign_main(argv[1:])
     parser = argparse.ArgumentParser(prog="devcore-project verify")
     parser.add_argument("--adapter", help="explicit repository-relative path to a committed v1 adapter")
     parser.add_argument("--seed", type=int, default=17)
@@ -3707,8 +4979,9 @@ def main(argv):
 
 
 if __name__ == "__main__":
+    VERIFY_EXECUTABLE = sys.argv[1]
     try:
-        raise SystemExit(main(sys.argv[1:]))
+        raise SystemExit(main(sys.argv[2:]))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         message = str(error) if isinstance(error, ValueError) else type(error).__name__
         raise SystemExit(f"ERROR: {message}") from None
@@ -3737,6 +5010,10 @@ main() {
     verify)
       require_no_xtrace
       verify_main "$@"
+      ;;
+    campaign)
+      require_no_xtrace
+      verify_main campaign "$@"
       ;;
     slots)
       require_no_xtrace
