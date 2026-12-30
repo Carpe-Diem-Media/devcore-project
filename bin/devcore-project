@@ -22,8 +22,8 @@ warn() { printf 'WARN: %s\n' "$*" >&2; }
 die()  { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
 usage() {
+  printf '%s v%s\n' "$PROGRAM" "$VERSION"
   cat <<'USAGE'
-devcore-project v1.3.1
 
 Reusable local-project bootstrap for the shared dev-core workstation stack.
 
