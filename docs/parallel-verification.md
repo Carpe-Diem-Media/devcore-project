@@ -14,7 +14,7 @@ The default upper bound is four workers. Admission chooses one, two, or four acc
 
 For the ordinary profile, only ports 55434–55437 are eligible. A loopback probe and the registry reservation avoid consenting allocations. Docker's actual loopback bind is the final authority. A bind failure fails the run. Ports 5432, 55432, 55433, 55438 (retained DEV), the managed HTTP pool 4220–4240, and shared services are outside verification's management even if unbound.
 
-## Explicit exact-eight profile (1.4.0 source candidate; not activated)
+## Explicit exact-eight profile (1.4.0; adaptive 1.4.1 source candidate, not activated)
 
 The existing default and 1/2/4-worker ceiling semantics are unchanged.
 A consumer that has separately reviewed the extended adapter/receipt
@@ -43,9 +43,19 @@ Immediately recheck before execution, after describe and before database
 creation; old observations cannot authorize lengthy setup after resource
 drift. During exact-eight work, retain the existing runtime guard and
 add an 8 GiB hard available-memory reserve, three one-second samples
-below 10 GiB as early stop, 64 MiB cumulative swap-out or sustained swap
-pressure, sustained memory/IO full pressure, effective CPU quota/affinity
-changes, and a 5 GiB runtime disk floor. Failed or deferred reservations
+below 10 GiB as early stop, strictly less than 64 MiB cumulative swap-out,
+sustained memory/IO full pressure, effective CPU quota/affinity changes,
+and a 5 GiB runtime disk floor. The 1.4.1 source candidate retains the
+three-positive one-second swap-interval early stop unless every observation
+in the uninterrupted streak (including baseline or previous endpoint and
+forced checkpoints) stays at least 19 GiB available with memory full avg10
+at most 1 and I/O full avg10 at most 5. Any observation outside these bands
+revokes that exception until a genuinely unchanged periodic swap counter;
+that endpoint seeds the next interval. Forced observations between scheduled
+interval ticks cannot reset or advance the periodic streak; an observation
+at a due tick is the normal periodic sample. A decreased counter fails closed. The
+absolute cumulative limit, zero swap-out preflight, all other guards and
+ordinary worker behavior remain unchanged. Failed or deferred reservations
 remain evidence, not grounds to retry or weaken limits. The resource log
 records phase, host effective available memory/CPU/pressure/disk/swap and
 owned process counts/RSS samples, not instantaneous peaks or aggregate PSS.

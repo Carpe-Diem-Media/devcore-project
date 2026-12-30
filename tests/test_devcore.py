@@ -716,11 +716,11 @@ class DevCoreBaselineTests(DevCoreProjectFixture):
     def test_repository_owned_version_is_reported(self):
         result = self.run_tool("version")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "devcore-project 1.4.0\n")
+        self.assertEqual(result.stdout, "devcore-project 1.4.1\n")
 
         help_result = self.run_tool("--help")
         self.assertEqual(help_result.returncode, 0, help_result.stderr)
-        self.assertEqual(help_result.stdout.splitlines()[0], "devcore-project v1.4.0")
+        self.assertEqual(help_result.stdout.splitlines()[0], "devcore-project v1.4.1")
 
     def test_plan_parses_contract_and_reports_only_secret_presence(self):
         result = self.run_tool("plan")
