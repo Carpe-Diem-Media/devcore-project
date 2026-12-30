@@ -51,8 +51,9 @@ in the uninterrupted streak (including baseline or previous endpoint and
 forced checkpoints) stays at least 19 GiB available with memory full avg10
 at most 1 and I/O full avg10 at most 5. Any observation outside these bands
 revokes that exception until a genuinely unchanged periodic swap counter;
-that endpoint seeds the next interval. Forced observations cannot reset or
-advance the periodic streak, and a decreased counter fails closed. The
+that endpoint seeds the next interval. Forced observations between scheduled
+interval ticks cannot reset or advance the periodic streak; an observation
+at a due tick is the normal periodic sample. A decreased counter fails closed. The
 absolute cumulative limit, zero swap-out preflight, all other guards and
 ordinary worker behavior remain unchanged. Failed or deferred reservations
 remain evidence, not grounds to retry or weaken limits. The resource log
