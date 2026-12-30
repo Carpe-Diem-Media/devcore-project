@@ -12,7 +12,102 @@ Run from the repository root. The explicit committed executable opts this invoca
 
 The default upper bound is four workers. Admission chooses one, two, or four according to free loopback ports, CPU affinity and load, memory availability, and free disk. It reserves at least three GiB of available memory for other work and budgets two GiB per shard. It allocates at most four shards across all consenting worktrees under the workstation user. A waiting invocation reaches the front of the queue before it can take capacity. All heavy phases use the same reservation and run sequentially apart from the assigned shards. Waiting is bounded and interruptible. Independent focused tests retain their existing path. The engine rejects an active run if host swap-out rises by one GiB or available memory falls below two GiB. It monitors long-running subprocesses and cache hashing and checks pressure again after application verification and cleanup. Cleanup continues independently of a tripped guard. It never falls back automatically after an execution failure.
 
-Only ports 55434–55437 are eligible. A loopback probe and the registry reservation avoid consenting allocations. Docker's actual loopback bind is the final authority. A bind failure fails the run. Ports 5432, 55432 and 55433 and shared services are outside the engine's management.
+For the ordinary profile, only ports 55434–55437 are eligible. A loopback probe and the registry reservation avoid consenting allocations. Docker's actual loopback bind is the final authority. A bind failure fails the run. Ports 5432, 55432, 55433, 55438 (retained DEV), the managed HTTP pool 4220–4240, and shared services are outside verification's management even if unbound.
+
+## Explicit exact-eight profile (1.4.0 source candidate; not activated)
+
+The existing default and 1/2/4-worker ceiling semantics are unchanged.
+A consumer that has separately reviewed the extended adapter/receipt
+contract can explicitly request eight workers, never implicitly:
+
+~~~sh
+devcore-project verify --adapter .devcore/verify --exact-workers 8 --wait 1 --deep
+~~~
+
+This requests exactly eight workers, each with two BEAM schedulers,
+or it defers before application preparation. The explicit disjoint
+eligible ports are 55680, 55681, 55682, 55683, 55684, 55685, 55686, 55687.
+They are not an extension of the four-port range. No lower worker count
+is substituted, and no new execution is started after a failure.
+No concurrent verification allocation or unresolved quarantine is
+allowed alongside the high profile. The same canonical admission queue,
+registry, owner-generation, process, allocation and cleanup rules apply
+to all profiles. Nonconsenting work is not seized or terminated.
+
+Before admission, the engine observes 120 seconds of stable effective
+memory, affinity/ancestor cgroup CPU quota, pressure and swap activity.
+Minimum availability is 19 GiB, at least 18 effective logical CPUs
+(and the existing load-aware two-CPU-per-worker budget), 15 GiB disk free,
+no swap-out during admission, and bounded memory/IO full pressure.
+Immediately recheck before execution, after describe and before database
+creation; old observations cannot authorize lengthy setup after resource
+drift. During exact-eight work, retain the existing runtime guard and
+add an 8 GiB hard available-memory reserve, three one-second samples
+below 10 GiB as early stop, 64 MiB cumulative swap-out or sustained swap
+pressure, sustained memory/IO full pressure, effective CPU quota/affinity
+changes, and a 5 GiB runtime disk floor. Failed or deferred reservations
+remain evidence, not grounds to retry or weaken limits. The resource log
+records phase, host effective available memory/CPU/pressure/disk/swap and
+owned process counts/RSS samples, not instantaneous peaks or aggregate PSS.
+
+Adapters remain protocol v1 but must explicitly acknowledge the new
+execution_profile object (name: "exact-eight", workers: 8, schedulers: 2,
+ports: the ordered eight-port list), and echo the exact source,
+generation, seed and deep fields in their describe response, before any
+cache/DB work. The same source/seed/deep/profile and actual ordered allocations
+are retained in the canonical run record. Existing adapters that only
+accept 1/2/4 cannot authorize eight setup or issue its receipt. This
+negotiation is removed from cache settings after exact acknowledgement;
+the adapter's compatible ordinary build settings remain the cache key.
+The adapter retains responsibility for independent full test/proof semantics. The same
+content-addressed compatible build cache is checked against its manifest
+once for control preparation and copied into private writable execution
+inputs and shards; no database, proof verdict or test outcome is cached.
+Timing history for the exact profile is separate because concurrency
+affects scheduling weights. The consumer owns all additional consent
+and independent qualification against its normal workflow.
+
+### Exact-profile record compatibility and rollback
+
+Expanded port records remain in the same canonical registry, including
+clean terminal records. A legacy executable that does not recognize
+these ports fails closed; no old runner can treat an active extended
+allocation as free capacity. The engine writes a durable compatibility
+marker before publishing the reservation, and explicit high profiles
+hold the existing user-local install operation lock. Updated installers
+and rollback refuse to change executables while the marker remains.
+
+Before a separately authorized downgrade/update that requires old
+record compatibility, stop ALL consenting verification and project
+handoffs, finish and preserve application receipts, then inspect any
+uncertain ownership through the ordinary verify --recover process.
+Do not archive an active, failed-cleanup or quarantined record. Only when
+physical cleanup is established may the operator explicitly run:
+
+~~~sh
+devcore-project verify --archive-clean-profiles
+~~~
+
+This takes the shared install operation and canonical admission locks,
+checks that every canonical record is terminal, clean and owner-free,
+and independently checks the exact extended generation/child processes,
+all submitted container IDs, allocation/name/generation labels and
+recorded loopback ports. It performs no database or process cleanup.
+It writes per-file checksum/byte manifests and atomically moves complete
+clean extended record directories under the private registry's
+archived-exact-profiles-v1 directory, retaining evidence unchanged;
+the compatibility marker is removed only after durable archival. An
+interrupted archive retains the barrier; resume revalidates every
+moved record's terminal status, owner identity and exact physical
+absence under the reacquired locks, and rejects orphan, corrupt,
+duplicate or missing manifests and unreadable evidence. A pending
+manifest is valid only for its exact still-live clean row. An unresolved create never becomes
+absence merely because a Docker lookup or port probe is empty. Existing
+1/2/4 records remain in place. Old-version rollback is safe only after
+this procedure and separately authorized verified executable rollback.
+A previous installer may not know the marker, so its presence and old
+reader refusal are intentionally not a license to use it. Do not remove
+the marker manually or hand-edit registry rows.
 
 ## Adapter protocol v1
 
@@ -49,4 +144,4 @@ The evidence directory contains the execution plan, phase results, process and p
 
 ## Extraction provenance
 
-WELL-245 adapts the supervision, relocatable cache, exact private checkout, longest-processing-time scheduling and validated local timing patterns from NewYou pilot PR #357 at `1fb44ad9a8f55d51e550280d367fc1a0eb65c9e2`, based on `c27efc06a4e3de7790a998c4df3fd9ba20e4738e`. The benchmark source was `7fac87f3e442492de28a665f690a1fd895d7056a`, tree `8ae713866fd06b7254311f705b1fee8c1ce85c71`. WELL-206 preserves the original evidence. Four remained preferred because the six-worker trial crossed the one-GiB host swap-out guard. No eight-worker trial was run. Those figures belong to the original NewYou candidate. The present DevCore fixture verifies engine behavior and does not establish canonical NewYou performance or adoption.
+WELL-245 adapts the supervision, relocatable cache, exact private checkout, longest-processing-time scheduling and validated local timing patterns from NewYou pilot PR #357 at `1fb44ad9a8f55d51e550280d367fc1a0eb65c9e2`, based on `c27efc06a4e3de7790a998c4df3fd9ba20e4738e`. The benchmark source was `7fac87f3e442492de28a665f690a1fd895d7056a`, tree `8ae713866fd06b7254311f705b1fee8c1ce85c71`. WELL-206 preserves the original evidence. Four remained preferred because the six-worker trial crossed the one-GiB host swap-out guard. No eight-worker trial was run in that original extraction. Those figures belong to the original NewYou candidate. The present DevCore fixture verifies engine behavior and does not establish canonical NewYou performance or adoption.

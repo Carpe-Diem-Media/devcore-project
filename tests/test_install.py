@@ -89,6 +89,30 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].read_bytes(), original_bytes)
 
+    def test_exact_profile_marker_blocks_install_and_rollback_until_archived(self):
+        for version in ("1.3.1", "1.4.0"):
+            checksum = self.write_source(version)
+            result = self.run_installer(version, checksum)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        original = self.target.read_bytes()
+        marker = self.home / ".local/state/devcore-verification-v1/exact-profile-reservations.json"
+        marker.parent.mkdir(parents=True)
+        marker.write_text('{"schema":1,"exact_profile_records":true}\n')
+        checksum = self.write_source("1.4.1")
+        for result in (self.run_installer("1.4.1", checksum), self.run_rollback()):
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("archive clean profiles", result.stderr)
+            self.assertEqual(self.target.read_bytes(), original)
+        # A malformed or dangling symlink cannot silently bypass the marker.
+        marker.unlink()
+        marker.symlink_to(self.root / "missing")
+        self.assertNotEqual(self.run_rollback().returncode, 0)
+        self.assertEqual(self.target.read_bytes(), original)
+        marker.unlink()  # models an independently validated archival
+        rolled_back = self.run_rollback()
+        self.assertEqual(rolled_back.returncode, 0, rolled_back.stderr)
+        self.assertEqual(self.target.read_bytes(), synthetic_tool("1.3.1"))
+
     def test_installer_sequences_backups_when_timestamp_repeats(self):
         date_bin = self.root / "mock-bin"
         date_bin.mkdir()

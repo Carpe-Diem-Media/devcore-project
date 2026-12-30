@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.0, unreleased
+
+- Add the explicit exact-eight-or-defer verification profile with independent
+  loopback allocations, typed adapter acknowledgement, conservative admission
+  and runtime pressure guards. Ordinary one/two/four-worker behavior is unchanged.
+- Preserve canonical verification evidence and require clean-only archival with
+  fresh ownership absence checks before a compatible version change. Project
+  adoption, executable installation and default activation remain separate.
+
 ## 1.3.1, unreleased
 
 - Reap exited adopted children during active verification phases while retaining
