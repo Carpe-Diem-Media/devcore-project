@@ -3,7 +3,7 @@ set -euo pipefail
 set +x
 umask 077
 
-VERSION="1.3.1"
+VERSION="1.4.0"
 PROGRAM="devcore-project"
 
 CENTRAL_DIR="${DEVCORE_CONFIG_DIR:-$HOME/.config/dev-core}"
@@ -47,7 +47,7 @@ Commands:
   slots manifest|enable|disable|status|acquire|run|release|retain|recover|verify
       Opt-in managed NewYou slots. See slots --help and docs/managed-slots.md.
 
-  verify --adapter PATH [options] | verify --recover
+  verify --adapter PATH [options] | verify --recover | verify --archive-clean-profiles
       Opt-in isolated local verification. See verify --help.
 
   plan
@@ -2683,6 +2683,14 @@ import time
 import uuid
 
 PORTS = range(55434, 55438)
+# Exact opt-in profiles never extend the legacy range: 55438 belongs to
+# a retained DEV allocation even if its listener is absent.
+EXACT_EIGHT = "exact-eight"
+EIGHT_PORTS = (55680, 55681, 55682, 55683, 55684, 55685, 55686, 55687)
+EXACT_PROFILE_PORTS = {EXACT_EIGHT: EIGHT_PORTS}
+PROTECTED_PORTS = frozenset((5432, 55432, 55433, 55438, *range(4220, 4241)))
+PROFILE_MARKER = "exact-profile-reservations.json"
+PROFILE_ARCHIVE = "archived-exact-profiles-v1"
 DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
 IMAGE = "postgres:18.6-alpine"
 PROTOCOL = 1
@@ -2690,6 +2698,13 @@ TOKEN = "DEVCORE_VERIFY_GENERATION"
 LABEL = "io.devcore.verify.generation"
 ALLOCATION_LABEL = "io.devcore.verify.allocation"
 GIB = 1024 ** 3
+MIB = 1024 ** 2
+EIGHT_MIN_AVAILABLE = 19 * GIB
+EIGHT_MIN_CPUS = 18
+EIGHT_MIN_DISK = 15 * GIB
+EIGHT_HARD_RESERVE = 8 * GIB
+EIGHT_EARLY_RESERVE = 10 * GIB
+EIGHT_MAX_SWAP = 64 * MIB
 BOOT = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 CANCELLED = False
 EXECUTION_CHECK = None
@@ -2967,9 +2982,179 @@ def sample(root):
                    for name in ("io", "memory") if Path(f"/proc/pressure/{name}").is_file()}}
 
 
-def available_ports(reserved):
+def exact_cgroup_limits(proc):
+    """Return the tightest actual cgroup v2 memory and CPU constraints."""
+    memberships = (proc / "self/cgroup").read_text().splitlines()
+    member = Path(next((line[3:] for line in memberships if line.startswith("0::")), ""))
+    require(member.is_absolute() and ".." not in member.parts, "exact profile cgroup membership unavailable")
+    for line in (proc / "self/mountinfo").read_text().splitlines():
+        before, _, after = line.partition(" - ")
+        fields = before.split()
+        if after.startswith("cgroup2 ") and fields[3] == "/":
+            mount = Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), fields[4]))
+            leaf = mount / member.relative_to("/")
+            if leaf.is_dir():
+                break
+    else:
+        raise ValueError("exact profile cgroup v2 hierarchy unavailable")
+    memory, cpus, quota_limits = [], [], []
+    for group in (leaf, *leaf.parents):
+        if group == mount:
+            break
+        limits = []
+        for name in ("memory.max", "memory.high"):
+            path = group / name
+            value = path.read_text().strip() if path.is_file() else "max"
+            if value != "max":
+                limits.append(int(value))
+        if limits:
+            memory.append(max(0, min(limits) - int((group / "memory.current").read_text())))
+        cpu = group / "cpu.max"
+        if cpu.is_file():
+            quota, period = cpu.read_text().split()
+            quota_limits.append([quota, period])
+            if quota != "max":
+                cpus.append(max(0, int(quota) // int(period)))
+    return (min(memory) if memory else None, min(cpus) if cpus else None, quota_limits)
+
+
+def exact_sample(state, proc=Path("/proc")):
+    metrics = sample(state)
+    memory, cpus, quota_limits = exact_cgroup_limits(proc)
+    if memory is not None:
+        metrics["available"] = min(metrics["available"], memory)
+    if cpus is not None:
+        metrics["cpus"] = min(metrics["cpus"], cpus)
+    metrics["affinity"] = sorted(os.sched_getaffinity(0))
+    metrics["cpu_limits"] = quota_limits
+    metrics["cpus"] = min(metrics["cpus"], len(metrics["affinity"]))
+    return metrics
+
+
+def pressure_full(metrics, kind):
+    rows = metrics["io"].get(kind, [])
+    require(len(rows) == 2, "exact profile pressure telemetry is unavailable")
+    full = next((line.split() for line in rows if line.startswith("full ")), None)
+    require(full is not None, "exact profile full pressure telemetry is unavailable")
+    values = dict(item.split("=", 1) for item in full[1:])
+    require(re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", values.get("avg10", "")),
+            "invalid exact profile pressure reading")
+    return float(values["avg10"])
+
+
+def exact_eight_capacity(metrics):
+    return (type(metrics["cpus"]) is int and metrics["cpus"] >= EIGHT_MIN_CPUS
+            and len(set(metrics["affinity"])) >= metrics["cpus"] and isinstance(metrics["cpu_limits"], list)
+            and metrics["available"] >= EIGHT_MIN_AVAILABLE and metrics["disk_free"] >= EIGHT_MIN_DISK
+            and headroom(metrics) >= 8 and pressure_full(metrics, "memory") <= 1
+            and pressure_full(metrics, "io") <= 5)
+
+
+def exact_eight_preflight(state, run):
+    samples = []
+    start = time.monotonic()
+    try:
+        for offset in range(0, 121, 5):
+            check_cancelled()
+            time.sleep(max(0, start + offset - time.monotonic()))
+            current = exact_sample(state)
+            current["observed_at"] = time.monotonic()
+            samples.append(current)
+            require(exact_eight_capacity(current), "exact-eight preflight capacity or pressure is insufficient")
+            require(current["swap_out"] == samples[0]["swap_out"],
+                    "exact-eight preflight observed host swap-out")
+            require(current["cpus"] == samples[0]["cpus"] and current["affinity"] == samples[0]["affinity"]
+                    and current["cpu_limits"] == samples[0]["cpu_limits"],
+                    "exact-eight CPU quota or affinity changed during preflight")
+        require(samples[-1]["observed_at"] - samples[0]["observed_at"] >= 119.9,
+                "exact-eight pressure observation did not span 120 seconds")
+        memory = [row["available"] for row in samples]
+        require(max(memory) - min(memory) <= 3 * GIB // 2, "exact-eight memory headroom was unstable")
+        return samples[-1]
+    finally:
+        save(run / "exact-profile-preflight.json", {"profile": EXACT_EIGHT, "requested": 8, "samples": samples})
+
+
+def check_exact_eight_capacity(reference, current, *, fresh=False):
+    if fresh:
+        require(0 <= time.monotonic() - reference["observed_at"] <= 5,
+                "exact-eight pressure check expired")
+    require(exact_eight_capacity(current), "exact-eight capacity or pressure is insufficient")
+    require(current["cpus"] == reference["cpus"] and current["affinity"] == reference["affinity"]
+            and current["cpu_limits"] == reference["cpu_limits"],
+            "exact-eight CPU quota or affinity changed")
+    require(current["swap_out"] == reference["swap_out"], "exact-eight observed host swap-out")
+    require(abs(current["available"] - reference["available"]) <= GIB,
+            "exact-eight available memory changed")
+
+
+def exact_eight_recheck(state, evidence, row, phase):
+    """An earlier admission cannot authorize long preparation on changed capacity."""
+    require(phase in ("before-execution", "post-describe", "before-databases"), "invalid exact profile capacity stage")
+    result = {"profile": EXACT_EIGHT, "requested": 8, "generation": row["generation"],
+              "admitted": row["admission"], "phase": phase, "accepted": False}
+    try:
+        current = exact_sample(state)
+        result["current"] = current
+        validate_exact_allocations(row)
+        require(len(row["allocations"]) == 8 and all(a["id"] is None
+                and a["creation"] == "not-submitted" for a in row["allocations"]),
+                "exact-eight recheck requires all eight unused reservations")
+        check_exact_eight_capacity(row["admission"], current)
+        result["accepted"] = True
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        result["reason"] = str(error) if isinstance(error, ValueError) else type(error).__name__
+        raise
+    finally:
+        save(evidence / f"exact-profile-{phase}.json", result)
+
+
+def profile_ports(row):
+    profile = row.get("profile")
+    require(profile is None or profile in EXACT_PROFILE_PORTS, "unknown exact verification profile")
+    return PORTS if profile is None else EXACT_PROFILE_PORTS[profile]
+
+
+def validate_exact_allocations(row):
+    """Reject inconsistent/protected port assignments before publishing or acting."""
+    require(row.get("profile") in EXACT_PROFILE_PORTS, "invalid exact verification profile")
+    ports = profile_ports(row)
+    source = row.get("source", {})
+    require(re.fullmatch(r"[0-9a-f]{32}", row["generation"])
+            and isinstance(source, dict) and set(source) == {"head", "tree"}
+            and all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value)
+                    for value in source.values())
+            and type(row.get("seed")) is int and 0 <= row["seed"] <= 1_000_000
+            and type(row.get("deep")) is bool and type(row.get("schedulers")) is int
+            and row["schedulers"] == 2,
+            "invalid exact profile source, seed, deep or scheduler binding")
+    allocations = row["allocations"]
+    require(isinstance(allocations, list) and len(allocations) in (0, len(ports)),
+            "exact profile allocation count differs")
+    if not allocations:
+        require(row.get("state") not in ("admitted", "preparing", "running", "verifying", "completed"),
+                "exact profile has no admitted allocations")
+        return
+    generation = row["generation"]
+    require(re.fullmatch(r"[0-9a-f]{32}", generation)
+            and tuple(a["port"] for a in allocations) == tuple(ports)
+            and len({a["identity"] for a in allocations}) == len(ports)
+            and len({a["id"] for a in allocations if a["id"] is not None}) ==
+                sum(a["id"] is not None for a in allocations)
+            and all(type(a["port"]) is int and a["port"] not in PROTECTED_PORTS
+                    and a["name"] == f"dc-verify-{generation}-{a['port']}"
+                    and re.fullmatch(r"[0-9a-f]{32}", a["identity"])
+                    and (a["id"] is None or re.fullmatch(r"[0-9a-f]{64}", a["id"]))
+                    and a.get("creation") in ("not-submitted", "uncertain", "verified", "absent")
+                    for a in allocations),
+            "invalid exact profile allocation identity or port")
+
+
+def available_ports(reserved, ports=PORTS):
+    require(tuple(ports) in (tuple(PORTS), *EXACT_PROFILE_PORTS.values())
+            and not set(ports) & PROTECTED_PORTS, "unapproved verification port pool")
     available = []
-    for port in PORTS:
+    for port in ports:
         if port in reserved:
             continue
         with socket.socket() as probe:
@@ -3121,6 +3306,12 @@ def database_marker(container, env, role, name, marker):
 
 
 def create_database(row, allocation, settings, run, env, observe):
+    require(type(allocation["port"]) is int and allocation["port"] in profile_ports(row)
+            and allocation["port"] not in PROTECTED_PORTS, "unapproved disposable database port")
+    if row.get("profile") is not None:
+        validate_exact_allocations(row)
+        require(allocation in row["allocations"] and allocation["id"] is None
+                and allocation["creation"] == "not-submitted", "invalid exact profile database creation")
     marker = settings["marker"] + ":" + allocation["identity"]
     role, name = settings["role"], settings["database"]
     admin = run / (allocation["name"] + ".admin")
@@ -3182,6 +3373,8 @@ def verify_ownership(info, generation, allocation):
 
 
 def cleanup(row, run, deadline=None):
+    if row.get("profile") is not None:
+        validate_exact_allocations(row)
     generation = row["generation"]
     own = row["owner"] == process_identity(os.getpid())
     if row["owner"][0] == BOOT:
@@ -3244,6 +3437,8 @@ def cleanup(row, run, deadline=None):
 
 def row_state(path, row, state):
     row["state"] = state
+    if row.get("profile") is not None:
+        validate_exact_allocations(row)
     row.setdefault("transitions", []).append([state, time.time()])
     save(path / "state.json", row)
 
@@ -3258,10 +3453,13 @@ def read_run(path):
     generation = row["generation"]
     require(re.fullmatch(r"[0-9a-f]{32}", generation) and path.name == f"run-{generation}",
             "invalid verification run identity")
+    if row.get("profile") is not None:
+        validate_exact_allocations(row)
+        return row
     ports = set()
     for allocation in row["allocations"]:
         port = allocation["port"]
-        require(type(port) is int and port in PORTS and port not in ports
+        require(type(port) is int and port in PORTS and port not in ports and port not in PROTECTED_PORTS
                 and allocation["name"] == f"dc-verify-{generation}-{port}"
                 and re.fullmatch(r"[0-9a-f]{32}", allocation["identity"])
                 and (allocation["id"] is None or re.fullmatch(r"[0-9a-f]{64}", allocation["id"])),
@@ -3271,13 +3469,15 @@ def read_run(path):
 
 
 def confirm_drained_absent(state, target):
-    match = re.fullmatch(r"([0-9a-f]{32}):(5543[4-7])", target)
+    match = re.fullmatch(r"([0-9a-f]{32}):([0-9]{5})", target)
     require(match is not None, "expected GENERATION:PORT")
     generation, port_text = match.groups()
     port = int(port_text)
     run = state / f"run-{generation}"
     require(run.is_dir(), "verification run does not exist")
     row = read_run(run)
+    require(port in profile_ports(row) and port not in PROTECTED_PORTS,
+            "port is outside the recorded verification profile")
     require(row["cleanup"] == "quarantined" and not owner_alive(row)
             and not list(tagged_processes(generation)), "allocation is not an abandoned quarantine")
     allocation = next((item for item in row["allocations"] if item["port"] == port), None)
@@ -3287,7 +3487,8 @@ def confirm_drained_absent(state, target):
     require(not owned_containers(allocation, env, 20)
             and not docker_inventory(f"label={LABEL}={generation}", env, 20)
             and not docker_inventory(f"name=^/{allocation['name']}$", env, 20)
-            and port in available_ports(set()), "Docker inventory or loopback port still shows an allocation")
+            and port in (available_ports(set(), profile_ports(row)) if row.get("profile") is not None
+                         else available_ports(set())), "Docker inventory or loopback port still shows an allocation")
     allocation["creation"] = "absent"
     allocation["operator_confirmed_drained"] = time.time()
     save(run / "state.json", row)
@@ -3318,7 +3519,25 @@ def reconcile(state, own, deadline=None):
     return active
 
 
-def admit(state, run, row, preferred, deadline):
+def mark_profile_records(state):
+    marker = state / PROFILE_MARKER
+    if marker.exists() or marker.is_symlink():
+        require_profile_marker(marker)
+    else:
+        save(marker, {"schema": 1, "exact_profile_records": True})
+
+
+def require_profile_marker(marker):
+    info = marker.lstat()
+    require(stat.S_ISREG(info.st_mode) and not marker.is_symlink() and info.st_uid == os.getuid()
+            and info.st_mode & 0o077 == 0 and info.st_nlink == 1
+            and read(marker) == {"schema": 1, "exact_profile_records": True},
+            "invalid exact profile rollback marker")
+
+
+def admit(state, run, row, preferred, deadline, *, pressure=None):
+    exact = row.get("profile") == EXACT_EIGHT
+    require((pressure is not None) == exact, "exact-eight preflight binding missing")
     while True:
         check_cancelled()
         with lock(state / "admission.lock", wait=max(0, deadline - time.monotonic())):
@@ -3328,18 +3547,271 @@ def admit(state, run, row, preferred, deadline):
             older = min(waiting, key=lambda item: (item["queued"], item["generation"]))
             reserved = [item["port"] for lease in active for item in lease["allocations"]]
             overlap = any(item["checkout"] == row["checkout"] and item["allocations"] for item in active)
-            metrics = sample(state)
-            ports = available_ports(reserved)
-            workers = worker_count(preferred, len(ports), 4 - len(reserved), headroom(metrics))
+            others = [item for item in active if item["generation"] != row["generation"]]
+            exclusive = any(item.get("profile") is not None and
+                            (item["allocations"] or item["cleanup"] == "quarantined")
+                            for item in others)
+            if exact:
+                metrics = exact_sample(state)
+                check_exact_eight_capacity(pressure, metrics, fresh=True)
+                ports = available_ports(reserved, EIGHT_PORTS)
+                # Eight is exclusive; no existing allocation or unresolved quarantine
+                # may coexist, and no smaller profile is silently selected.
+                workers = 8 if tuple(ports) == EIGHT_PORTS and not reserved and not exclusive and not any(
+                    item["cleanup"] == "quarantined" for item in others) else 0
+            else:
+                metrics = sample(state)
+                ports = available_ports(reserved)
+                workers = 0 if exclusive else worker_count(preferred, len(ports), 4 - len(reserved), headroom(metrics))
             if older["generation"] == row["generation"] and workers and not overlap:
-                row["allocations"] = [{"port": port, "identity": uuid.uuid4().hex, "id": None,
-                                       "creation": "not-submitted", "name": f"dc-verify-{row['generation']}-{port}"}
-                                      for port in ports[:workers]]
+                allocations = [{"port": port, "identity": uuid.uuid4().hex, "id": None,
+                                "creation": "not-submitted", "name": f"dc-verify-{row['generation']}-{port}"}
+                               for port in ports[:workers]]
+                if exact:
+                    validate_exact_allocations({**row, "allocations": allocations})
+                    # Persist rollback barrier before assigning extended reservations,
+                    # even in memory; a marker failure cannot leak an extended row.
+                    mark_profile_records(state)
+                row["allocations"] = allocations
                 row["admission"] = metrics
                 row_state(run, row, "admitted")
                 return
         require(time.monotonic() < deadline, "resource admission timed out")
         time.sleep(0.25)
+
+
+@contextmanager
+def profile_operation(home):
+    """Coordinate exact profiles and archives with user-local install/rollback."""
+    directory = home / ".local/bin"
+    info = directory.lstat()
+    require(stat.S_ISDIR(info.st_mode) and directory.resolve() == directory
+            and info.st_uid == os.getuid() and info.st_mode & 0o022 == 0,
+            "unsafe user-local executable directory for exact profile")
+    with lock(directory / ".devcore-project-operation.lock", wait=0):
+        yield
+
+
+def profile_archive_manifest(run):
+    """Hash complete private retained evidence without following any links."""
+    private(run)
+    files = {}
+    def unreadable(error):
+        raise error
+    for directory, children, names in os.walk(run, followlinks=False, onerror=unreadable):
+        for child in children:
+            path = Path(directory) / child
+            require(stat.S_ISDIR(path.lstat().st_mode) and path.resolve() == path,
+                    "unsafe exact profile archive directory")
+        for name in names:
+            path = Path(directory) / name
+            info = path.lstat()
+            require(stat.S_ISREG(info.st_mode) and path.resolve() == path
+                    and info.st_uid == os.getuid(), "unsafe exact profile archive member")
+            checksum = hashlib.sha256()
+            with path.open("rb") as artifact:
+                for block in iter(lambda: artifact.read(1024 * 1024), b""):
+                    checksum.update(block)
+            files[str(path.relative_to(run))] = {"sha256": checksum.hexdigest(), "bytes": info.st_size}
+    require("state.json" in files, "exact profile archive missing state")
+    return {"schema": 1, "generation": run.name.removeprefix("run-"), "files": files}
+
+
+def archive_lstat(path):
+    """Only an explicit missing entry is absent, never an unreadable one."""
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
+def archive_live_registry(state):
+    """Strictly enumerate all live rows; reject unreadable or unsafe evidence.
+
+    An empty private, correctly named directory with a genuinely missing
+    state.json is a known prepublication record: allocation publication
+    cannot precede the first atomic state. A non-empty or unsafe one is
+    not evidence of absence.
+    """
+    info = state.lstat()
+    require(stat.S_ISDIR(info.st_mode) and state.resolve() == state
+            and info.st_uid == os.getuid() and info.st_mode & 0o077 == 0,
+            "unsafe live verification registry")
+    rows = {}
+    for run in sorted(state.iterdir()):
+        if not run.name.startswith("run-"):
+            continue
+        require(re.fullmatch(r"run-[0-9a-f]{32}", run.name), "invalid live verification run directory")
+        directory = run.lstat()
+        require(stat.S_ISDIR(directory.st_mode) and run.resolve() == run
+                and directory.st_uid == os.getuid() and directory.st_mode & 0o077 == 0,
+                "unsafe live verification run directory")
+        metadata = archive_lstat(run / "state.json")
+        if metadata is None:
+            require(not list(run.iterdir()) and os.path.samestat(directory, run.lstat()),
+                    "nonempty or changed prepublication verification directory")
+            rows[run.name] = (run, None)
+            continue
+        require(stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.getuid()
+                and metadata.st_mode & 0o077 == 0 and metadata.st_nlink == 1,
+                "unsafe live verification metadata")
+        rows[run.name] = (run, read_run(run))
+    return rows
+
+
+def require_terminal_clean(row):
+    require(row["cleanup"] == "clean" and not owner_alive(row)
+            and row["state"] in ("completed", "failed", "cancelled", "incomplete"),
+            "verification records are not quiescent; recover before archive")
+
+
+def require_exact_physical_absence(run, row, env):
+    """Fresh independent absence proof for both live and already moved rows."""
+    require_terminal_clean(row)
+    validate_exact_allocations(row)
+    generation = row["generation"]
+    require(archive_lstat(run / "work") is None
+            and not list(tagged_processes(generation))
+            and not docker_inventory(f"label={LABEL}={generation}", env, 20),
+            "exact profile still owns execution resources")
+    for allocation in row["allocations"]:
+        identifier = allocation["id"]
+        unsubmitted = allocation["creation"] == "not-submitted" and identifier is None and row["state"] != "completed"
+        require((allocation["creation"] == "absent" or unsubmitted)
+                and (row["state"] != "completed" or identifier is not None)
+                and (identifier is None or container_info(identifier, env, 20) is None)
+                and not owned_containers(allocation, env, 20)
+                and not docker_inventory(f"name=^/{allocation['name']}$", env, 20)
+                and allocation["port"] in available_ports(set(), profile_ports(row)),
+                "exact profile cleanup or loopback port not independently absent")
+
+
+def profile_archive_pairs(destination, live):
+    """Every archived run needs a manifest; a pending manifest may bind a live row.
+
+    Reject unknown, orphaned or duplicate members instead of silently
+    forgetting evidence after a crash between manifest and atomic rename.
+    """
+    archives, manifests = {}, {}
+    for item in sorted(destination.iterdir()):
+        if re.fullmatch(r"run-[0-9a-f]{32}", item.name):
+            require(item.is_dir() and not item.is_symlink(), "unsafe archived exact profile directory")
+            archives[item.name] = item
+        elif re.fullmatch(r"run-[0-9a-f]{32}\.manifest\.json", item.name):
+            info = item.lstat()
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                    and info.st_mode & 0o077 == 0 and info.st_nlink == 1,
+                    "unsafe exact profile archive manifest")
+            manifests[item.name.removesuffix(".manifest.json")] = item
+        else:
+            raise ValueError("unknown exact profile archive member")
+    require(not set(archives) & set(live), "duplicate live and archived exact profile record")
+    require(set(archives) <= set(manifests), "archived exact profile missing manifest")
+    require(set(manifests) <= set(archives) | set(live), "orphan exact profile archive manifest")
+    for name, manifest in manifests.items():
+        run = archives[name] if name in archives else live[name]
+        require(read(manifest) == profile_archive_manifest(run), "exact profile archive manifest differs")
+    return archives, manifests
+
+
+def archive_clean_profiles(state):
+    """Preserve clean exact-profile evidence before an explicitly approved rollback.
+
+    This is not recovery: never delete containers, terminate processes, discard
+    uncertain creates, or move any record while an execution is still active.
+    Caller must also quiesce project handoffs which consume the live receipt.
+    """
+    with lock(state / "admission.lock"):
+        rows = {}
+        live = archive_live_registry(state)
+        live_names = set(live)
+        for name, (run, row) in live.items():
+            if row is None:
+                continue
+            require_terminal_clean(row)
+            if row.get("profile") is not None:
+                rows[name] = (run, row)
+        marker = state / PROFILE_MARKER
+        marker_exists = archive_lstat(marker) is not None
+        if marker_exists:
+            require_profile_marker(marker)
+        require(marker_exists or not any(row["allocations"] for _, row in rows.values()),
+                "live exact profile reservation is missing its rollback marker")
+        env = dict(os.environ)
+        destination = state / PROFILE_ARCHIVE
+        if rows or archive_lstat(destination) is not None:
+            destination = private(destination)
+            # A manifest can be pending for a live exact row, but not for
+            # a legacy, missing-state or missing live row. Include all live
+            # names in duplicate detection even when they are not exact.
+            archives, manifests = profile_archive_pairs(destination, {name: run for name, (run, _) in rows.items()})
+            require(not set(archives) & live_names, "duplicate live and archived exact profile record")
+            for archived in archives.values():
+                archived_row = read_run(archived)
+                require_exact_physical_absence(archived, archived_row, env)
+            for run, row in rows.values():
+                require_exact_physical_absence(run, row, env)
+            # All live and interrupted records were validated before moving
+            # any. Each manifest is durable before the atomic directory move.
+            for name, (run, _) in rows.items():
+                manifest = profile_archive_manifest(run)
+                manifest_file = destination / (name + ".manifest.json")
+                if name in manifests:
+                    require(read(manifest_file) == manifest, "exact profile archive manifest differs")
+                else:
+                    require(archive_lstat(manifest_file) is None,
+                            "exact profile archive manifest unexpectedly exists")
+                    save(manifest_file, manifest)
+                run.rename(destination / name)
+                require(profile_archive_manifest(destination / name) == manifest,
+                        "archived exact profile bytes changed")
+            # Reacquired locks and old manifests are not physical absence
+            # proof. Reparse and recheck every moved record, including those
+            # moved before an interrupted invocation, just before release.
+            archives, _ = profile_archive_pairs(destination, {})
+            for name, archived in archives.items():
+                require(archive_lstat(state / name) is None,
+                        "duplicate live and archived exact profile record")
+                require_exact_physical_absence(archived, read_run(archived), env)
+            # Legacy entry points can publish an empty planned row before
+            # taking the admission lock. Recheck any observed live rows too;
+            # they cannot allocate until this lock is released.
+            for _, live_row in archive_live_registry(state).values():
+                if live_row is not None:
+                    require_terminal_clean(live_row)
+                    require(live_row.get("profile") is None,
+                            "exact profile still remains in live registry")
+            for directory in (destination, state):
+                fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+        marker.unlink(missing_ok=True)
+        fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    return len(rows)
+
+
+def exact_profile_description(value, binding):
+    """Require an explicit, typed adapter acknowledgement before any setup.
+
+    The v1 ordinary adapter settings are returned unchanged for the existing
+    compatible content-addressed cache key, not keyed by execution count.
+    """
+    keys = ("execution_profile", "source", "generation", "seed", "deep")
+    require(isinstance(value, dict) and all(
+        value.get(key) == binding[key] and type(value.get(key)) is type(binding[key]) for key in keys),
+        "adapter did not acknowledge exact profile and invocation")
+    profile = value["execution_profile"]
+    require(set(profile) == {"name", "workers", "schedulers", "ports"}
+            and type(profile["workers"]) is int and type(profile["schedulers"]) is int
+            and type(profile["ports"]) is list and all(type(port) is int for port in profile["ports"]),
+            "invalid exact profile adapter acknowledgement")
+    return adapter_description({key: item for key, item in value.items() if key not in keys})
 
 
 def adapter_description(value):
@@ -3489,22 +3961,29 @@ def copy_cache(source, target, paths, *, env):
                 env=env, timeout=180)
 
 
-def execution_guard(state, generation, timeout):
-    baseline = sample(state)
+def execution_guard(state, generation, timeout, row=None):
+    exact = row is not None and row.get("profile") == EXACT_EIGHT
+    sampler = exact_sample if exact else sample
+    baseline = sampler(state)
     samples = []
     next_sample = 0
     deadline = time.monotonic() + timeout
+    low_streak = swap_streak = pressure_streak = 0
+    last_swap = baseline["swap_out"]
 
     def observe(force=False):
-        nonlocal next_sample
+        nonlocal next_sample, low_streak, swap_streak, pressure_streak, last_swap
         check_cancelled()
         instant = time.monotonic()
         if instant >= deadline:
             raise ExecutionLimit("verification execution timed out")
         if not force and instant < next_sample:
             return
-        measured = sample(state)
+        interval_sample = instant >= next_sample
+        measured = sampler(state)
         measured["at"] = time.time()
+        if exact:
+            measured["phase"] = row["state"]
         owned = list(tagged_processes(generation))
         measured["owned_processes"] = len(owned)
         measured["owned_rss_bytes"] = 0
@@ -3515,20 +3994,49 @@ def execution_guard(state, generation, timeout):
             except (FileNotFoundError, ProcessLookupError):
                 continue
         samples.append(measured)
-        next_sample = instant + 1
+        if interval_sample or not exact:
+            next_sample = instant + 1
+        if exact:
+            admitted = row["admission"]
+            if (measured["cpus"] != admitted["cpus"] or measured["affinity"] != admitted["affinity"]
+                    or measured["cpu_limits"] != admitted["cpu_limits"]):
+                raise ExecutionLimit("exact-eight CPU quota or affinity changed during execution")
+            try:
+                pressured = pressure_full(measured, "memory") > 1 or pressure_full(measured, "io") > 5
+            except (ValueError, KeyError, TypeError) as error:
+                raise ExecutionLimit("exact-eight pressure telemetry is unavailable") from error
+            if interval_sample:
+                low_streak = low_streak + 1 if measured["available"] < EIGHT_EARLY_RESERVE else 0
+                swap_streak = swap_streak + 1 if measured["swap_out"] > last_swap else 0
+                last_swap = measured["swap_out"]
+                pressure_streak = pressure_streak + 1 if pressured else 0
+            if (measured["available"] < EIGHT_HARD_RESERVE or low_streak >= 3
+                    or not 0 <= measured["swap_out"] - baseline["swap_out"] < EIGHT_MAX_SWAP
+                    or swap_streak >= 3 or pressure_streak >= 3 or measured["disk_free"] < 5 * GIB):
+                raise ExecutionLimit("exact-eight workstation headroom, swap, disk or sustained pressure threshold exceeded")
         if measured["available"] < 2 * GIB or measured["swap_out"] - baseline["swap_out"] >= GIB:
             raise ExecutionLimit("workstation memory or swap threshold exceeded")
 
-    return observe, {"baseline": baseline, "samples": samples}
+    resources = {"baseline": baseline, "samples": samples}
+    if exact:
+        resources["profile"] = EXACT_EIGHT
+    return observe, resources
 
 
 def execute(state, run, row, source, args, observe):
     generation = row["generation"]
+    exact = row.get("profile") == EXACT_EIGHT
+    if exact:
+        validate_exact_allocations(row)
+        require(len(row["allocations"]) == 8, "exact-eight execution needs all eight allocations")
     evidence = private(run / "evidence")
+    if exact:
+        exact_eight_recheck(state, evidence, row, "before-execution")
+        observe(force=True)
     workspace = private(run / "work")
     control = workspace / "control"
     count = len(row["allocations"])
-    schedulers = min(4, max(1, (row["admission"]["cpus"] - 2) // count))
+    schedulers = 2 if exact else min(4, max(1, (row["admission"]["cpus"] - 2) // count))
     row["schedulers"] = schedulers
     row_state(run, row, "preparing")
     def spec(phase, work, name, request, env):
@@ -3536,6 +4044,9 @@ def execute(state, run, row, source, args, observe):
 
     binding = {"protocol": PROTOCOL, "generation": generation, "source": source, "seed": args.seed,
                "deep": args.deep, "evidence": str(evidence)}
+    if exact:
+        binding["execution_profile"] = {"name": EXACT_EIGHT, "workers": 8, "schedulers": 2,
+                                        "ports": list(EIGHT_PORTS)}
     env = child_environment(generation, schedulers, workspace)
     checkout(Path(row["checkout"]), control, source, env)
     env = child_environment(generation, schedulers, control)
@@ -3543,7 +4054,11 @@ def execute(state, run, row, source, args, observe):
     def phase(name, request=None, database=None):
         return run_phase([spec(name, control, name, request or {}, {**env, **(database or {})})], observe)[0]
 
-    settings = adapter_description(phase("describe"))
+    description = phase("describe")
+    settings = exact_profile_description(description, binding) if exact else adapter_description(description)
+    if exact:
+        exact_eight_recheck(state, evidence, row, "post-describe")
+        observe(force=True)
     paths = settings["cache_paths"]
     for path in paths:
         require(not (control / path).exists() and not (control / path).is_symlink(),
@@ -3553,6 +4068,9 @@ def execute(state, run, row, source, args, observe):
                                  lambda: phase("prepare"), args.cold, env)
     inputs = private(workspace / "inputs")
     copy_cache(control, inputs, paths, env=env)
+    if exact:
+        exact_eight_recheck(state, evidence, row, "before-databases")
+        observe(force=True)
     databases = []
     for allocation in row["allocations"]:
         observe()
@@ -3561,7 +4079,8 @@ def execute(state, run, row, source, args, observe):
     discovered = phase("discover", {"allocation": row["allocations"][0]["identity"]}, databases[0])
     units = inventory(discovered.get("units"))
     require(len(units) >= count, "adapter has fewer independent units than admitted workers")
-    history_path = private(state / "timings") / f"{digest([key, schedulers])}.json"
+    timing_key = [key, schedulers, EXACT_EIGHT] if exact else [key, schedulers]
+    history_path = private(state / "timings") / f"{digest(timing_key)}.json"
     weights, _ = weights_and_history(history_path, units)
     shards = allocate(weights, count)
     save(evidence / "plan.json", {"source": source, "shards": shards, "weights_us": weights,
@@ -3608,19 +4127,26 @@ def main(argv):
     parser = argparse.ArgumentParser(prog="devcore-project verify")
     parser.add_argument("--adapter", help="explicit repository-relative path to a committed v1 adapter")
     parser.add_argument("--seed", type=int, default=17)
-    parser.add_argument("--workers", type=int, default=4, choices=(1, 2, 4), help="upper bound")
+    workers = parser.add_mutually_exclusive_group()
+    workers.add_argument("--workers", type=int, choices=(1, 2, 4), help="upper bound (default four)")
+    workers.add_argument("--exact-workers", type=int, choices=(8,), help="explicit exclusive exact-eight profile")
     parser.add_argument("--wait", type=int, default=180, help="maximum admission wait in seconds")
     parser.add_argument("--timeout", type=int, default=3600, help="maximum execution time in seconds")
     parser.add_argument("--cold", action="store_true", help="prepare fresh inputs without deleting the cache")
     parser.add_argument("--deep", action="store_true", help="request the project's deep verification")
-    parser.add_argument("--recover", action="store_true", help="reconcile abandoned executions without starting one")
+    maintenance = parser.add_mutually_exclusive_group()
+    maintenance.add_argument("--recover", action="store_true", help="reconcile abandoned executions without starting one")
+    maintenance.add_argument("--archive-clean-profiles", action="store_true",
+                             help="preserve verified clean exact-profile records before rollback")
     parser.add_argument("--confirm-drained-absent", metavar="GENERATION:PORT",
                         help="with --recover, certify the old Docker request cannot still complete")
     args = parser.parse_args(argv)
     require(args.recover or args.confirm_drained_absent is None, "absence confirmation requires --recover")
     require(1 <= args.wait <= 1800 and 1 <= args.timeout <= 7200 and 0 <= args.seed <= 1_000_000,
             "invalid wait, execution timeout or seed")
-    require(bool(args.adapter) != args.recover, "select an adapter or --recover")
+    require(sum((bool(args.adapter), args.recover, args.archive_clean_profiles)) == 1,
+            "select an adapter, --recover or --archive-clean-profiles")
+    require(args.exact_workers is None or bool(args.adapter), "exact workers require an adapter")
     require(ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0 and hasattr(os, "pidfd_open"),
             "verification requires Linux process supervision")
     signal.signal(signal.SIGINT, cancelled)
@@ -3629,6 +4155,11 @@ def main(argv):
     home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
     state = private(home / ".local/state/devcore-verification-v1")
     require("," not in str(state), "verification state path contains a Docker mount delimiter")
+    if args.archive_clean_profiles:
+        with profile_operation(home):
+            count = archive_clean_profiles(state)
+        print(f"Preserved {count} clean exact-profile verification record(s) for rollback.")
+        return 0
     if args.recover:
         with lock(state / "admission.lock"):
             if args.confirm_drained_absent is not None:
@@ -3638,6 +4169,14 @@ def main(argv):
                     "owned resources remain quarantined")
         print("Verification recovery complete.")
         return 0
+    if args.exact_workers is not None:
+        with profile_operation(home):
+            return run_verification(args, state)
+    return run_verification(args, state)
+
+
+def run_verification(args, state):
+    global EXECUTION_CHECK
     root = Path.cwd()
     require(command(("git", "rev-parse", "--show-toplevel"), cwd=root) == str(root),
             "run verification from the project checkout root")
@@ -3649,18 +4188,21 @@ def main(argv):
     run = private(state / f"run-{generation}")
     row = {"generation": generation, "owner": process_identity(os.getpid()), "checkout": str(root),
            "source": source, "allocations": [], "cleanup": "pending"}
+    if args.exact_workers is not None:
+        row.update(profile=EXACT_EIGHT, seed=args.seed, deep=args.deep, schedulers=2)
     row_state(run, row, "planned")
     terminal = "failed"
     exit_code = 1
     resources = None
     try:
+        pressure = exact_eight_preflight(state, run) if args.exact_workers is not None else None
         admission_deadline = time.monotonic() + args.wait
         with lock(state / "admission.lock", wait=args.wait):
             check_cancelled()
             row["queued"] = time.monotonic_ns()
             row_state(run, row, "waiting")
-        admit(state, run, row, args.workers, admission_deadline)
-        observe, resources = execution_guard(state, generation, args.timeout)
+        admit(state, run, row, args.exact_workers or args.workers or 4, admission_deadline, pressure=pressure)
+        observe, resources = execution_guard(state, generation, args.timeout, row if pressure is not None else None)
         EXECUTION_CHECK = observe
         history, units, durations = execute(state, run, row, source, args, observe)
         check_cancelled()

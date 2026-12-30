@@ -29,6 +29,17 @@ The installer validates the supplied digest, the executable's embedded version, 
 
 The installer never downloads unpinned content, uses `sudo`, or changes the user's installed command unless the user runs it. Failed verification leaves the existing executable untouched.
 
+For the explicit exact-eight source candidate (1.4.0), extended canonical
+verification records deliberately block older executables. The installer
+and rollback also reject the durable exact-profile compatibility marker.
+Recover any unresolved runs, finish all project receipt consumers, and
+follow the reviewed [clean archival procedure](parallel-verification.md#exact-profile-record-compatibility-and-rollback)
+before an explicitly authorized installer/rollback operation. It uses
+the same operation lock and preserves complete evidence with manifests;
+never directly remove the marker or switch versions while a high
+profile owns resources. Release, installation and consumer activation
+remain separate reviewed steps.
+
 ## Roll back
 
 Run:

@@ -41,6 +41,13 @@ operation_lock_mode="$(stat -c '%a' -- "$operation_lock")" || die "cannot inspec
 [[ -O "$operation_lock" && "$operation_lock_mode" == 600 ]] || \
   die "operation lock must be owned by the current user with mode 0600"
 
+# Exact-profile runs acquire this same operation lock for their lifetime.
+# Their retained extended records must be proved clean and archived before
+# installing or rolling back an executable that might not read those ports.
+profile_marker="$home_real/.local/state/devcore-verification-v1/exact-profile-reservations.json"
+[[ ! -e "$profile_marker" && ! -L "$profile_marker" ]] || \
+  die "exact-profile verification records remain; recover and explicitly archive clean profiles before changing the executable"
+
 if [[ -L "$target" ]]; then
   die "refusing to replace a symlink at the install target"
 fi
