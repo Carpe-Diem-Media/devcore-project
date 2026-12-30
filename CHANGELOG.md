@@ -1,6 +1,15 @@
 # Changelog
 
-## 1.4.0, unreleased
+## 1.4.1, unreleased
+
+- Make the exact-eight early swap-interval guard sensitive to the existing
+  admission-grade headroom and pressure bounds across every observed sample.
+  Preserve the strict cumulative 64 MiB limit and all other existing safeguards;
+  ordinary one/two/four-worker behavior is unchanged. Report distinct runtime
+  resource stop reasons. Source candidate only; release and consumer adoption
+  remain separately reviewed.
+
+## 1.4.0, released 2026-12-30
 
 - Add the explicit exact-eight-or-defer verification profile with independent
   loopback allocations, typed adapter acknowledgement, conservative admission

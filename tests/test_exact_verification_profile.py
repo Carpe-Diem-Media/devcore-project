@@ -212,6 +212,131 @@ class ExactAdmissionTests(TestCase):
             with self.assertRaises(api["ExecutionLimit"]):observe()
 
 
+class ExactRuntimeSwapTests(TestCase):
+    """Counterfactual resource sequences; no actual paging or DB allocation."""
+
+    def setUp(self):
+        self.api=engine()
+        self.good=metrics(self.api)
+        self.gib=self.api["GIB"]
+        self.mib=self.api["MIB"]
+        self.page=4096
+
+    def pressure(self, memory=0, io=0):
+        return {kind: ["some avg10=0.00", f"full avg10={value}"]
+                for kind, value in (("memory", memory), ("io", io))}
+
+    def tick(self, elapsed, pages, *, force=False, **changes):
+        return elapsed, force, dict(swap_out=pages*self.page, **changes)
+
+    def trace(self, sequence, *, baseline=None, failure=None, exact=True):
+        clock=[0.]
+        initial=dict(self.good, **(baseline or {}))
+        samples=Mock(side_effect=[initial]+[dict(self.good, **changes) for _,_,changes in sequence])
+        row=record(self.api, state="running") if exact else None
+        key="exact_sample" if exact else "sample"
+        with (patch.dict(self.api,{key:samples,"tagged_processes":lambda *_:[]}),
+              patch.object(self.api["time"],"monotonic",side_effect=lambda:clock[0])):
+            observe, evidence=self.api["execution_guard"](Path("/synthetic"),GEN,100,row)
+            for i,(elapsed,force,_changes) in enumerate(sequence):
+                clock[0]=elapsed
+                if failure and i==len(sequence)-1:
+                    with self.assertRaisesRegex(self.api["ExecutionLimit"], failure):
+                        observe(force=force)
+                else:
+                    observe(force=force)
+            self.assertEqual(len(evidence["samples"]),len(sequence))
+        self.assertEqual(samples.call_count,len(sequence)+1)
+
+    def test_high_headroom_streak_is_allowed_at_existing_boundaries_until_hard_cap(self):
+        safe=self.pressure(memory=1, io=5)
+        seq=[self.tick(i,p,io=safe) for i,p in enumerate([1,2,3,100,400,64*256-1])]
+        self.trace(seq)
+        self.trace(seq+[self.tick(6,64*256,io=safe)],failure="cumulative swap-out limit")
+
+    def test_any_risk_in_positive_interval_streak_revokes_early_exemption(self):
+        for risky in (dict(available=19*self.gib-1),dict(io=self.pressure(memory=1.01)),
+                      dict(io=self.pressure(io=5.01))):
+            for position in range(3):
+                with self.subTest(risk=risky,position=position):
+                    seq=[self.tick(i,i+1,**(risky if i==position else {})) for i in range(3)]
+                    self.trace(seq,failure="unsafe sustained swap-out")
+        self.trace([self.tick(i,i+1) for i in range(3)],
+                   baseline=dict(available=19*self.gib-1),failure="unsafe sustained swap-out")
+
+    def test_forced_observations_before_first_or_inside_streak_cannot_be_erased(self):
+        low=dict(available=19*self.gib-1)
+        # A forced observation before the first positive interval counts, even
+        # when its own swap counter has not advanced, and later high samples
+        # do not restore the exemption.
+        self.trace([self.tick(0,0),self.tick(.2,0,force=True,**low),
+                    self.tick(1,1),self.tick(2,2),self.tick(3,3)],failure="unsafe sustained swap-out")
+        self.trace([self.tick(0,1),self.tick(.2,1,force=True,**low),
+                    self.tick(.4,1,force=True),self.tick(1,2),self.tick(2,3)],failure="unsafe sustained swap-out")
+        # Forced checkpoints never count as extra periodic intervals.
+        self.trace([self.tick(0,1,**low),self.tick(.2,2,force=True),
+                    self.tick(.4,3,force=True),self.tick(1,4),self.tick(2,5)],failure="unsafe sustained swap-out")
+        # A risk observed after a third safe interval revokes exemption now,
+        # even with no additional periodic tick or newly swapped page.
+        self.trace([self.tick(0,1),self.tick(1,2),self.tick(2,3),
+                    self.tick(2.2,3,force=True,**low)],failure="unsafe sustained swap-out")
+
+    def test_true_unchanged_interval_resets_streak_but_risky_endpoint_is_preserved(self):
+        prefix=[self.tick(0,1,available=19*self.gib-1),self.tick(1,2)]
+        next_three=[self.tick(3,3),self.tick(4,4),self.tick(5,5)]
+        self.trace(prefix+[self.tick(2,2)]+next_three)
+        self.trace(prefix+[self.tick(2,2,available=19*self.gib-1)]+next_three,
+                   failure="unsafe sustained swap-out")
+        # A backward counter is not a genuine unchanged interval.
+        self.trace([self.tick(0,2),self.tick(1,1)],failure="swap-out counter decreased")
+        self.trace([self.tick(0,2),self.tick(.2,1,force=True)],failure="swap-out counter decreased")
+
+    def test_other_exact_runtime_limits_and_unreadable_pressure_still_fail(self):
+        self.trace([self.tick(0,0,available=8*self.gib)])
+        self.trace([self.tick(0,0,available=8*self.gib-1)],failure="hard memory reserve")
+        self.trace([self.tick(i,0,available=10*self.gib-1) for i in range(3)],failure="sustained low memory")
+        self.trace([self.tick(i,0,available=10*self.gib) for i in range(3)])
+        self.trace([self.tick(i,0,io=self.pressure(memory=1.01)) for i in range(3)],failure="sustained full pressure")
+        self.trace([self.tick(i,0,io=self.pressure(io=5.01)) for i in range(3)],failure="sustained full pressure")
+        self.trace([self.tick(0,0,disk_free=5*self.gib)])
+        self.trace([self.tick(0,0,disk_free=5*self.gib-1)],failure="runtime disk floor")
+        self.trace([self.tick(0,0,cpu_limits=[["1800001","100000"]])],failure="CPU quota or affinity")
+        self.trace([self.tick(0,1,io={})],failure="pressure telemetry is unavailable")
+        self.trace([self.tick(0,1,io={"memory":[1,2]})],failure="pressure telemetry is unavailable")
+        # Both pressure metrics must be read, even if the first is unsafe.
+        self.trace([self.tick(0,1,io={"memory":self.pressure(memory=2)["memory"]})],failure="pressure telemetry is unavailable")
+        self.trace([self.tick(0,0)],baseline=dict(swap_out=self.page),failure="cumulative swap-out limit")
+
+    def test_invalid_baseline_or_cancelled_or_timed_out_run_cannot_benefit(self):
+        with (patch.dict(self.api,{"exact_sample":Mock(return_value=dict(self.good,io={}))}),
+              self.assertRaisesRegex(self.api["ExecutionLimit"], "pressure telemetry is unavailable")):
+            self.api["execution_guard"](Path("/synthetic"),GEN,100,record(self.api,state="running"))
+        clock=[0.]
+        samples=Mock(side_effect=[self.good]+[dict(self.good,swap_out=i*self.page) for i in range(1,4)])
+        with (patch.dict(self.api,{"exact_sample":samples,"tagged_processes":lambda *_:[]}),
+              patch.object(self.api["time"],"monotonic",side_effect=lambda:clock[0])):
+            observe,evidence=self.api["execution_guard"](Path("/synthetic"),GEN,3,record(self.api,state="running"))
+            for i in range(3):
+                clock[0]=i
+                observe()
+            with patch.dict(self.api,{"CANCELLED":True}),self.assertRaises(KeyboardInterrupt):
+                observe(force=True)
+            clock[0]=3
+            with self.assertRaisesRegex(self.api["ExecutionLimit"],"timed out"):
+                observe(force=True)
+            self.assertEqual(len(evidence["samples"]),3)
+            self.assertEqual(samples.call_count,4)
+
+    def test_ordinary_profiles_keep_original_memory_and_swap_limits(self):
+        # Legacy path has no exact pressure, affinity or streak constraints.
+        seq=[self.tick(i,i+1,available=3*self.gib) for i in range(4)]
+        self.trace(seq,exact=False)
+        self.trace([self.tick(0,self.gib//self.page-1,available=2*self.gib)],exact=False)
+        self.trace([self.tick(0,self.gib//self.page,available=2*self.gib)],exact=False,failure="workstation memory or swap threshold")
+        self.trace([self.tick(0,0,available=2*self.gib-1)],exact=False,failure="workstation memory or swap threshold")
+
+
+
 class ExactArchiveTests(TestCase):
     def fake_absent(self,api):
         return {"owner_alive":lambda *_:False,"tagged_processes":lambda *_:[],

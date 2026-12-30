@@ -3,7 +3,7 @@ set -euo pipefail
 set +x
 umask 077
 
-VERSION="1.4.0"
+VERSION="1.4.1"
 PROGRAM="devcore-project"
 
 CENTRAL_DIR="${DEVCORE_CONFIG_DIR:-$HOME/.config/dev-core}"
@@ -3969,10 +3969,27 @@ def execution_guard(state, generation, timeout, row=None):
     next_sample = 0
     deadline = time.monotonic() + timeout
     low_streak = swap_streak = pressure_streak = 0
-    last_swap = baseline["swap_out"]
+    last_swap = last_observed_swap = baseline["swap_out"]
+
+    def runtime_pressure(metrics):
+        try:
+            return pressure_full(metrics, "memory"), pressure_full(metrics, "io")
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as error:
+            raise ExecutionLimit("exact-eight pressure telemetry is unavailable") from error
+
+    def unsafe_swap_headroom(metrics, memory_pressure, io_pressure):
+        # An exception to the early swap streak is allowed only at the
+        # existing admission-grade headroom and pressure boundaries.
+        return (metrics["available"] < EIGHT_MIN_AVAILABLE
+                or memory_pressure > 1 or io_pressure > 5)
+
+    # An interval begins at its previous endpoint, including the baseline.
+    # Forced checkpoints are real observations, even between periodic ticks.
+    swap_streak_unsafe = unsafe_swap_headroom(baseline, *runtime_pressure(baseline)) if exact else False
 
     def observe(force=False):
         nonlocal next_sample, low_streak, swap_streak, pressure_streak, last_swap
+        nonlocal last_observed_swap, swap_streak_unsafe
         check_cancelled()
         instant = time.monotonic()
         if instant >= deadline:
@@ -4001,19 +4018,45 @@ def execution_guard(state, generation, timeout, row=None):
             if (measured["cpus"] != admitted["cpus"] or measured["affinity"] != admitted["affinity"]
                     or measured["cpu_limits"] != admitted["cpu_limits"]):
                 raise ExecutionLimit("exact-eight CPU quota or affinity changed during execution")
-            try:
-                pressured = pressure_full(measured, "memory") > 1 or pressure_full(measured, "io") > 5
-            except (ValueError, KeyError, TypeError) as error:
-                raise ExecutionLimit("exact-eight pressure telemetry is unavailable") from error
+            memory_pressure, io_pressure = runtime_pressure(measured)
+            pressured = memory_pressure > 1 or io_pressure > 5
+            unsafe = unsafe_swap_headroom(measured, memory_pressure, io_pressure)
+            swap_delta = measured["swap_out"] - baseline["swap_out"]
+            if not 0 <= swap_delta < EIGHT_MAX_SWAP:
+                raise ExecutionLimit(f"exact-eight cumulative swap-out limit exceeded (delta_bytes={swap_delta})")
+            # The host's cumulative page-out counter must not fall. A
+            # backwards observation cannot reset a positive interval streak.
+            if measured["swap_out"] < last_observed_swap:
+                raise ExecutionLimit("exact-eight swap-out counter decreased during execution")
+            last_observed_swap = measured["swap_out"]
+            swap_streak_unsafe = swap_streak_unsafe or unsafe
             if interval_sample:
                 low_streak = low_streak + 1 if measured["available"] < EIGHT_EARLY_RESERVE else 0
-                swap_streak = swap_streak + 1 if measured["swap_out"] > last_swap else 0
+                if measured["swap_out"] > last_swap:
+                    swap_streak += 1
+                else:
+                    # Only a real unchanged periodic interval resets the
+                    # streak. Its endpoint seeds the next interval's risk.
+                    swap_streak = 0
+                    swap_streak_unsafe = unsafe
                 last_swap = measured["swap_out"]
                 pressure_streak = pressure_streak + 1 if pressured else 0
-            if (measured["available"] < EIGHT_HARD_RESERVE or low_streak >= 3
-                    or not 0 <= measured["swap_out"] - baseline["swap_out"] < EIGHT_MAX_SWAP
-                    or swap_streak >= 3 or pressure_streak >= 3 or measured["disk_free"] < 5 * GIB):
-                raise ExecutionLimit("exact-eight workstation headroom, swap, disk or sustained pressure threshold exceeded")
+            reason = None
+            if measured["available"] < EIGHT_HARD_RESERVE:
+                reason = "hard memory reserve"
+            elif measured["disk_free"] < 5 * GIB:
+                reason = "runtime disk floor"
+            elif low_streak >= 3:
+                reason = "sustained low memory"
+            elif pressure_streak >= 3:
+                reason = "sustained full pressure"
+            elif swap_streak >= 3 and swap_streak_unsafe:
+                reason = "unsafe sustained swap-out"
+            if reason is not None:
+                raise ExecutionLimit(f"exact-eight {reason} exceeded (available_bytes={measured['available']}, "
+                                     f"swap_out_delta_bytes={swap_delta}, swap_intervals={swap_streak}, "
+                                     f"memory_full_avg10={memory_pressure}, io_full_avg10={io_pressure}, "
+                                     f"disk_free_bytes={measured['disk_free']})")
         if measured["available"] < 2 * GIB or measured["swap_out"] - baseline["swap_out"] >= GIB:
             raise ExecutionLimit("workstation memory or swap threshold exceeded")
 
