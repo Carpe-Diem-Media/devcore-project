@@ -3,7 +3,7 @@ set -euo pipefail
 set +x
 umask 077
 
-VERSION="1.4.1"
+VERSION="1.5.0"
 PROGRAM="devcore-project"
 
 CENTRAL_DIR="${DEVCORE_CONFIG_DIR:-$HOME/.config/dev-core}"
@@ -2687,8 +2687,13 @@ PORTS = range(55434, 55438)
 # a retained DEV allocation even if its listener is absent.
 EXACT_EIGHT = "exact-eight"
 EIGHT_PORTS = (55680, 55681, 55682, 55683, 55684, 55685, 55686, 55687)
-EXACT_PROFILE_PORTS = {EXACT_EIGHT: EIGHT_PORTS}
-PROTECTED_PORTS = frozenset((5432, 55432, 55433, 55438, *range(4220, 4241)))
+DUAL_PROFILES = {"dot": "dual-four-dot", "shared": "dual-four-shared"}
+DUAL_PORTS = {
+    DUAL_PROFILES["dot"]: (55800, 55801, 55802, 55803),
+    DUAL_PROFILES["shared"]: (55810, 55811, 55812, 55813),
+}
+EXACT_PROFILE_PORTS = {EXACT_EIGHT: EIGHT_PORTS, **DUAL_PORTS}
+PROTECTED_PORTS = frozenset((5432, 55432, 55433, 55438, 55820, 55821, *range(4220, 4241)))
 PROFILE_MARKER = "exact-profile-reservations.json"
 PROFILE_ARCHIVE = "archived-exact-profiles-v1"
 DOCKER = ("docker", "--host", "unix:///var/run/docker.sock")
@@ -2705,6 +2710,16 @@ EIGHT_MIN_DISK = 15 * GIB
 EIGHT_HARD_RESERVE = 8 * GIB
 EIGHT_EARLY_RESERVE = 10 * GIB
 EIGHT_MAX_SWAP = 64 * MIB
+# WELL-579 candidate resource envelope; admission and actual qualified
+# concurrent operation are distinct. No limits are changed on the host.
+DUAL_APP_MEMORY = {2: 4 * GIB, 4: 11 * GIB // 2}
+DUAL_APP_CPUS = {2: 4, 4: 8}
+DUAL_PG_MEMORY = 512 * MIB
+DUAL_PG_CPU_MILLI = 400
+DUAL_HOST_MEMORY = 8 * GIB
+DUAL_HOST_CPU_MILLI = 4000
+DUAL_MIN_DISK = 15 * GIB
+DUAL_CGROUP = Path("/sys/fs/cgroup")
 BOOT = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 CANCELLED = False
 EXECUTION_CHECK = None
@@ -2780,7 +2795,7 @@ def check_cancelled():
 
 
 @contextmanager
-def lock(path, wait=30):
+def lock(path, wait=30, *, shared=False):
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         info = os.fstat(fd)
@@ -2789,7 +2804,7 @@ def lock(path, wait=30):
         deadline = time.monotonic() + wait
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
                 check_cancelled()
@@ -3109,6 +3124,291 @@ def exact_eight_recheck(state, evidence, row, phase):
         save(evidence / f"exact-profile-{phase}.json", result)
 
 
+def is_dual(row):
+    return row.get("profile") in DUAL_PORTS
+
+
+def dual_scope_name(lane, lease):
+    require(lane in DUAL_PROFILES and isinstance(lease, str)
+            and re.fullmatch(r"[0-9a-f]{32}", lease), "invalid dual lane custody")
+    return f"newyou-dual-{lane}-{lease}.scope"
+
+
+def validate_dual_binding(row):
+    lane, lease, requested = row.get("lane"), row.get("lane_lease"), row.get("requested_workers")
+    require(lane in DUAL_PROFILES and row.get("profile") == DUAL_PROFILES[lane]
+            and type(requested) is int and requested in DUAL_APP_MEMORY,
+            "invalid dual lane/profile or requested workers")
+    name = dual_scope_name(lane, lease)
+    scope = row.get("scope")
+    require(isinstance(scope, dict) and set(scope) == {"relative", "device", "inode", "memory_max",
+            "memory_high", "cpu_milli", "swap_max"} and isinstance(scope["relative"], str),
+            "missing exact dual application scope")
+    rel = Path(scope["relative"])
+    require(rel.is_absolute() and ".." not in rel.parts and rel.name == name
+            and len(rel.parts) > 3 and rel.parts[1:3] == ("user.slice", f"user-{os.getuid()}.slice")
+            and all(type(scope[key]) is int and scope[key] >= 0
+                    for key in ("device", "inode", "memory_max", "memory_high", "cpu_milli", "swap_max"))
+            and scope["inode"] > 0 and scope["memory_max"] == DUAL_APP_MEMORY[requested]
+            and scope["memory_high"] == DUAL_APP_MEMORY[requested] - MIB * 512
+            and scope["cpu_milli"] == DUAL_APP_CPUS[requested] * 1000 and scope["swap_max"] == 0,
+            "dual lane application scope or budget differs")
+
+
+def dual_cgroup_path(relative, root=DUAL_CGROUP):
+    rel = Path(relative)
+    require(rel.is_absolute() and ".." not in rel.parts, "invalid dual cgroup path")
+    leaf = root / rel.relative_to("/")
+    require(leaf.resolve() == leaf and (root / "cgroup.controllers").is_file(),
+            "dual lane requires canonical cgroup v2")
+    return leaf
+
+
+def dual_owner_scope(row, *, proc=Path("/proc"), root=DUAL_CGROUP):
+    """Read actual kernel scope, never caller-asserted resource limits.
+
+    Both engines run under consumer-established sibling user scopes. PG
+    containers are separately charged and capped. The existing owner
+    identity is checked on both sides of the measurement.
+    """
+    owner = row["owner"]
+    require(isinstance(owner, list) and len(owner) == 3
+            and process_identity(owner[1]) == owner, "dual lane owner identity is unavailable")
+    lines = (proc / str(owner[1]) / "cgroup").read_text().splitlines()
+    matches = [line[3:] for line in lines if line.startswith("0::")]
+    require(len(matches) == 1, "dual lane cgroup membership is unavailable")
+    relative = matches[0]
+    leaf = dual_cgroup_path(relative, root)
+    info = leaf.stat()
+    quota, period = (leaf / "cpu.max").read_text().split()
+    require(quota.isdecimal() and period.isdecimal() and int(period) > 0
+            and int(quota) * 1000 % int(period) == 0, "dual lane CPU hard quota is unavailable")
+    scope = {
+        "relative": relative, "device": info.st_dev, "inode": info.st_ino,
+        "memory_max": int((leaf / "memory.max").read_text()),
+        "memory_high": int((leaf / "memory.high").read_text()),
+        "cpu_milli": int(quota) * 1000 // int(period),
+        "swap_max": int((leaf / "memory.swap.max").read_text()),
+    }
+    validate_dual_binding({**row, "scope": scope})
+    require(row.get("scope") is None or row["scope"] == scope, "dual application scope changed")
+    first_current = int((leaf / "memory.current").read_text())
+    counters = dict(line.split() for line in (leaf / "memory.stat").read_text().splitlines())
+    events = dict(line.split() for line in (leaf / "memory.events").read_text().splitlines())
+    current = int((leaf / "memory.current").read_text())
+    reported_anon = int(counters["anon"])
+    swap = int((leaf / "memory.swap.current").read_text())
+    require(0 <= first_current <= scope["memory_max"] and 0 <= current <= scope["memory_max"]
+            and reported_anon >= 0 and swap == 0,
+            "dual application scope exceeds its kernel limits")
+    # Accounting gauges are not atomic. A racing anonymous/current reading
+    # can only reduce the credit, never invent available memory.
+    anon = min(reported_anon, first_current, current)
+    current_info = leaf.stat()
+    require(process_identity(owner[1]) == owner and current_info.st_ino == scope["inode"]
+            and current_info.st_dev == scope["device"]
+            and (proc / str(owner[1]) / "cgroup").read_text().splitlines() == lines,
+            "dual scope identity changed during observation")
+    return {"scope": scope, "anon": anon, "current": current, "swap": swap,
+            "oom": int(events["oom"]), "oom_kill": int(events["oom_kill"])}
+
+
+def dual_parent_capacity(scope, root=DUAL_CGROUP):
+    """Exclude our deliberately smaller leaf envelope from host admission.
+
+    The common parent's actual ancestor limits still constrain both
+    cooperating sibling scopes. A missing non-root controller fails closed.
+    """
+    leaf = dual_cgroup_path(scope["relative"], root)
+    memory, cpus = None, None
+    quota_limits = []
+    for parent in leaf.parents:
+        if parent == root.parent:
+            break
+        require(parent == root or root in parent.parents, "dual scope ancestor escaped cgroup v2")
+        if parent != root:
+            for key in ("memory.max", "memory.high"):
+                limit = (parent / key).read_text().strip()
+                if limit != "max":
+                    value = int(limit) - int((parent / "memory.current").read_text())
+                    memory = value if memory is None else min(memory, value)
+            quota, period = (parent / "cpu.max").read_text().split()
+            quota_limits.append([quota, period])
+            if quota != "max":
+                value = int(quota) // int(period)
+                cpus = value if cpus is None else min(cpus, value)
+        if parent == root:
+            break
+    return memory, cpus, quota_limits
+
+
+def dual_host_frame(state, row, peers=(), *, stable=True):
+    """Bracket observed resident anonymous memory to avoid double charging it.
+
+    Only exact, distinct, current sibling app scopes are credited. Kernel
+    memory.stat anon is resident non-file memory excluded from MemAvailable;
+    no page cache, PostgreSQL or inferred process/cause credit is taken.
+    The smaller of both bracket readings is charged/credited. This is still
+    a conservative admission estimate, with hard capped actual scopes and
+    independent runtime guard on the uncredited host headroom.
+    """
+    rows = [row, *peers]
+    first = [dual_owner_scope(item) for item in rows]
+    first_affinities = [sorted(os.sched_getaffinity(item["owner"][1])) for item in rows]
+    paths = [Path(item["scope"]["relative"]) for item in first]
+    require(len(set(paths)) == len(paths) and len({path.parent for path in paths}) == 1,
+            "dual scopes must be distinct siblings")
+    before = sample(state)
+    parent1 = dual_parent_capacity(first[0]["scope"])
+    after = sample(state)
+    parent2 = dual_parent_capacity(first[0]["scope"])
+    second = [dual_owner_scope(item) for item in rows]
+    require(all(a["scope"] == b["scope"] for a, b in zip(first, second))
+            and (before["swap_out"] == after["swap_out"] if stable
+                 else before["swap_out"] <= after["swap_out"])
+            and before["cpus"] == after["cpus"]
+            and parent1[1:] == parent2[1:],
+            "dual host capacity changed while measuring")
+    affinity = sorted(os.sched_getaffinity(0))
+    second_affinities = [sorted(os.sched_getaffinity(item["owner"][1])) for item in rows]
+    require(all(value == affinity for value in first_affinities + second_affinities),
+            "dual owner affinity changed or differs from shared capacity")
+    for peer in peers:
+        require(peer["admission"]["affinity"] == affinity
+                and peer["admission"]["cpu_limits"] == parent2[2],
+                "dual peer affinity or ancestor CPU capacity differs")
+    available = min(before["available"], after["available"],
+                    *[m for m in (parent1[0], parent2[0]) if m is not None])
+    cpus = min(after["cpus"], len(affinity), *[m for m in (parent2[1],) if m is not None])
+    # Credit only resident anon, with both endpoints checked and within
+    # each actual cgroup memory.current and hard cap.
+    credit = sum(min(a["anon"], b["anon"]) for a, b in zip(first, second))
+    result = {**after, "available": available, "cpus": cpus, "affinity": affinity,
+              "cpu_limits": parent2[2], "anon_credit": credit,
+              "scope_observation": second[0], "peer_scopes": [item["scope"] for item in second[1:]]}
+    if stable:
+        for kind in ("memory", "io"):
+            require(pressure_full(before, kind) <= 1 if kind == "memory" else pressure_full(before, kind) <= 5,
+                    "dual host pressure exceeded during observation")
+    return result
+
+
+def dual_required_capacity(rows, selected_workers):
+    """Global budget includes every existing reservation and the candidate."""
+    memory, cpu = DUAL_HOST_MEMORY, DUAL_HOST_CPU_MILLI
+    for index, row in enumerate(rows):
+        requested = row["requested_workers"]
+        count = selected_workers if index == 0 else len(row["allocations"])
+        require(count in (2, 4) and count <= requested, "invalid dual worker budget")
+        memory += DUAL_APP_MEMORY[requested] + count * DUAL_PG_MEMORY
+        cpu += DUAL_APP_CPUS[requested] * 1000 + count * DUAL_PG_CPU_MILLI
+    return memory, cpu
+
+
+def dual_capacity(metrics, rows, selected_workers):
+    need_memory, need_cpu = dual_required_capacity(rows, selected_workers)
+    return (metrics["available"] >= DUAL_HOST_MEMORY
+            and metrics["available"] + metrics["anon_credit"] >= need_memory
+            and metrics["cpus"] * 1000 >= need_cpu
+            and metrics["disk_free"] >= DUAL_MIN_DISK
+            and pressure_full(metrics, "memory") <= 1 and pressure_full(metrics, "io") <= 5)
+
+
+def dual_preflight(state, run, row):
+    samples = []
+    start = time.monotonic()
+    try:
+        for offset in range(0, 121, 5):
+            check_cancelled()
+            time.sleep(max(0, start + offset - time.monotonic()))
+            current = dual_host_frame(state, row)
+            current["observed_at"] = time.monotonic()
+            samples.append(current)
+            require(dual_capacity(current, [row], 2), "dual lane preflight capacity or pressure is insufficient")
+            require(current["swap_out"] == samples[0]["swap_out"], "dual lane preflight observed host swap-out")
+            require(current["affinity"] == samples[0]["affinity"] and current["cpu_limits"] == samples[0]["cpu_limits"]
+                    and current["cpus"] == samples[0]["cpus"], "dual lane CPU capacity changed")
+        require(samples[-1]["observed_at"] - samples[0]["observed_at"] >= 119.9,
+                "dual lane pressure observation did not span 120 seconds")
+        return samples[-1]
+    finally:
+        save(run / "exact-profile-preflight.json", {"profile": row["profile"],
+             "requested": row["requested_workers"], "samples": samples})
+
+
+def dual_window(reference, current, *, fresh=False):
+    if fresh:
+        require(0 <= time.monotonic() - reference["observed_at"] <= 5, "dual lane pressure check expired")
+    require(current["affinity"] == reference["affinity"] and current["cpu_limits"] == reference["cpu_limits"]
+            and current["cpus"] == reference["cpus"] and current["swap_out"] == reference["swap_out"],
+            "dual lane pressure/CPU/swap check changed")
+
+
+def dual_peer_rows(row, active):
+    others = [item for item in active if item["generation"] != row["generation"]]
+    if any(item.get("cleanup") == "quarantined" or not owner_alive(item)
+           or (item["allocations"] and (not is_dual(item) or item.get("lane") == row["lane"]))
+           for item in others):
+        return None
+    peers = [item for item in others if item["allocations"]]
+    require(len(peers) <= 1 and len({item["checkout"] for item in [row, *peers]}) == len(peers) + 1,
+            "dual reservations overlap")
+    return peers
+
+
+def dual_turn(row, active, peers):
+    # Older ordinary/exact high requests keep FIFO priority; a waiter for an
+    # already occupied dual lane must not block the other free lane.
+    occupied = {item["lane"] for item in peers}
+    eligible = [item for item in active if item["state"] == "waiting"
+                and (not is_dual(item) or item["lane"] not in occupied)]
+    return bool(eligible) and min(eligible, key=lambda item: (item["queued"], item["generation"]))["generation"] == row["generation"]
+
+
+def dual_admission_choice(state, row, active, pressure):
+    peers = dual_peer_rows(row, active)
+    if peers is None or not dual_turn(row, active, peers):
+        return [], None
+    metrics = dual_host_frame(state, row, peers)
+    dual_window(pressure, metrics, fresh=True)
+    reserved = {a["port"] for item in active for a in item["allocations"]}
+    pool = profile_ports(row)
+    available = available_ports(reserved, pool)
+    for count in (4, 2):
+        if (count <= row["requested_workers"] and count + sum(len(item["allocations"]) for item in peers) <= 8
+                and all(port in available for port in pool[:count])
+                and dual_capacity(metrics, [row, *peers], count)):
+            return list(pool[:count]), metrics
+    return [], None
+
+
+def dual_recheck(state, evidence, row, phase):
+    require(phase in ("before-execution", "post-describe", "before-databases"), "invalid dual capacity stage")
+    result = {"profile": row["profile"], "generation": row["generation"], "phase": phase, "accepted": False}
+    try:
+        with lock(state / "admission.lock"):
+            registry = archive_live_registry(state)
+            active = [item for _, item in registry.values() if item is not None and item["cleanup"] != "clean"]
+            registered = [item for item in active if item["generation"] == row["generation"]]
+            require(len(registered) == 1 and registered[0]["allocations"] == row["allocations"],
+                    "dual reservation changed")
+            peers = dual_peer_rows(row, active)
+            require(peers is not None, "dual peer reservation/cleanup differs")
+            current = dual_host_frame(state, row, peers)
+            result["current"] = current
+            dual_window(row["admission"], current)
+            require(dual_capacity(current, [row, *peers], len(row["allocations"])),
+                    "dual lane aggregate capacity is insufficient")
+            require(all(a["id"] is None and a["creation"] == "not-submitted" for a in row["allocations"]),
+                    "dual setup recheck requires unused owned reservations")
+            result["accepted"] = True
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        result["reason"] = str(error) if isinstance(error, ValueError) else type(error).__name__
+        raise
+    finally:
+        save(evidence / f"exact-profile-{phase}.json", result)
+
+
 def profile_ports(row):
     profile = row.get("profile")
     require(profile is None or profile in EXACT_PROFILE_PORTS, "unknown exact verification profile")
@@ -3129,7 +3429,12 @@ def validate_exact_allocations(row):
             and row["schedulers"] == 2,
             "invalid exact profile source, seed, deep or scheduler binding")
     allocations = row["allocations"]
-    require(isinstance(allocations, list) and len(allocations) in (0, len(ports)),
+    if is_dual(row):
+        validate_dual_binding(row)
+        counts = (0, 2, 4) if row["requested_workers"] == 4 else (0, 2)
+    else:
+        counts = (0, len(ports))
+    require(isinstance(allocations, list) and len(allocations) in counts,
             "exact profile allocation count differs")
     if not allocations:
         require(row.get("state") not in ("admitted", "preparing", "running", "verifying", "completed"),
@@ -3137,8 +3442,8 @@ def validate_exact_allocations(row):
         return
     generation = row["generation"]
     require(re.fullmatch(r"[0-9a-f]{32}", generation)
-            and tuple(a["port"] for a in allocations) == tuple(ports)
-            and len({a["identity"] for a in allocations}) == len(ports)
+            and tuple(a["port"] for a in allocations) == tuple(ports)[:len(allocations)]
+            and len({a["identity"] for a in allocations}) == len(allocations)
             and len({a["id"] for a in allocations if a["id"] is not None}) ==
                 sum(a["id"] is not None for a in allocations)
             and all(type(a["port"]) is int and a["port"] not in PROTECTED_PORTS
@@ -3325,7 +3630,9 @@ def create_database(row, allocation, settings, run, env, observe):
         allocation["creation"] = "not-submitted"
         save(run / "state.json", row)
 
-    container = command((*DOCKER, "create", "--pull", "never", "--name", allocation["name"],
+    budget = ("--memory", str(DUAL_PG_MEMORY), "--memory-swap", str(DUAL_PG_MEMORY),
+              "--cpus", "0.4") if is_dual(row) else ()
+    container = command((*DOCKER, "create", "--pull", "never", *budget, "--name", allocation["name"],
                          "--label", f"{LABEL}={row['generation']}",
                          "--label", f"{ALLOCATION_LABEL}={allocation['identity']}", "--publish",
                          f"127.0.0.1:{allocation['port']}:5432", "--tmpfs", "/var/lib/postgresql",
@@ -3337,6 +3644,11 @@ def create_database(row, allocation, settings, run, env, observe):
     save(run / "state.json", row)
     info = container_info(container, env)
     verify_ownership(info, row["generation"], allocation)
+    if is_dual(row):
+        host = info.get("HostConfig", {})
+        require(host.get("Memory") == DUAL_PG_MEMORY and host.get("MemorySwap") == DUAL_PG_MEMORY
+                and host.get("NanoCpus") == DUAL_PG_CPU_MILLI * 1_000_000,
+                "actual dual PostgreSQL hard resource limits differ")
     allocation["creation"] = "verified"
     save(run / "state.json", row)
     command((*DOCKER, "start", container), env=env, timeout=30)
@@ -3503,7 +3815,9 @@ def reconcile(state, own, deadline=None):
         row = read_run(run)
         if row.get("cleanup") == "clean":
             continue
-        if run == own or owner_alive(row):
+        if run == own or owner_alive(row) or is_dual(row):
+            # A dual lane may have an abandoned consumer supervisor outside
+            # the engine. Never globally recover or release its reservation.
             active.append(row)
             continue
         try:
@@ -3537,7 +3851,10 @@ def require_profile_marker(marker):
 
 def admit(state, run, row, preferred, deadline, *, pressure=None):
     exact = row.get("profile") == EXACT_EIGHT
-    require((pressure is not None) == exact, "exact-eight preflight binding missing")
+    dual = is_dual(row)
+    require((pressure is not None) == (exact or dual), "extended profile preflight binding missing")
+    if dual:
+        return admit_dual(state, run, row, preferred, deadline, pressure)
     while True:
         check_cancelled()
         with lock(state / "admission.lock", wait=max(0, deadline - time.monotonic())):
@@ -3549,7 +3866,8 @@ def admit(state, run, row, preferred, deadline, *, pressure=None):
             overlap = any(item["checkout"] == row["checkout"] and item["allocations"] for item in active)
             others = [item for item in active if item["generation"] != row["generation"]]
             exclusive = any(item.get("profile") is not None and
-                            (item["allocations"] or item["cleanup"] == "quarantined")
+                            (item["allocations"] or item["cleanup"] == "quarantined"
+                             or (is_dual(item) and not owner_alive(item)))
                             for item in others)
             if exact:
                 metrics = exact_sample(state)
@@ -3580,16 +3898,48 @@ def admit(state, run, row, preferred, deadline, *, pressure=None):
         time.sleep(0.25)
 
 
+def admit_dual(state, run, row, preferred, deadline, pressure):
+    require(preferred == row["requested_workers"] and owner_alive(row), "invalid dual admission request")
+    while True:
+        check_cancelled()
+        with lock(state / "admission.lock", wait=max(0, deadline - time.monotonic())):
+            check_cancelled()
+            registry = archive_live_registry(state)
+            active = [item for _, item in registry.values() if item is not None and item["cleanup"] != "clean"]
+            matches = [item for item in active if item["generation"] == row["generation"]]
+            require(len(matches) == 1 and matches[0] == row, "durable dual waiting reservation differs")
+            ports, metrics = dual_admission_choice(state, row, active, pressure)
+            if ports:
+                allocations = [{"port": port, "identity": uuid.uuid4().hex, "id": None,
+                                "creation": "not-submitted", "name": f"dc-verify-{row['generation']}-{port}"}
+                               for port in ports]
+                validate_exact_allocations({**row, "allocations": allocations})
+                # Existing canonical marker and admission mutex are shared
+                # across every profile; no alternate registry or port probe
+                # can reserve capacity. Marker must predate the reservation.
+                mark_profile_records(state)
+                row["allocations"] = allocations
+                row["admission"] = metrics
+                row_state(run, row, "admitted")
+                return
+        require(time.monotonic() < deadline, "dual lane resource admission timed out")
+        time.sleep(0.25)
+
+
 @contextmanager
-def profile_operation(home):
+def profile_operation(home, *, shared=False):
     """Coordinate exact profiles and archives with user-local install/rollback."""
     directory = home / ".local/bin"
     info = directory.lstat()
     require(stat.S_ISDIR(info.st_mode) and directory.resolve() == directory
             and info.st_uid == os.getuid() and info.st_mode & 0o022 == 0,
             "unsafe user-local executable directory for exact profile")
-    with lock(directory / ".devcore-project-operation.lock", wait=0):
-        yield
+    if shared:
+        with lock(directory / ".devcore-project-operation.lock", wait=0, shared=True):
+            yield
+    else:
+        with lock(directory / ".devcore-project-operation.lock", wait=0):
+            yield
 
 
 def profile_archive_manifest(run):
@@ -3665,10 +4015,55 @@ def require_terminal_clean(row):
             "verification records are not quiescent; recover before archive")
 
 
+def require_dual_scope_absent(row):
+    validate_dual_binding(row)
+    scope = row["scope"]
+    path = dual_cgroup_path(scope["relative"])
+    info = archive_lstat(path)
+    if info is not None:
+        require(info.st_ino == scope["inode"] and info.st_dev == scope["device"]
+                and dict(line.split() for line in (path / "cgroup.events").read_text().splitlines()).get("populated") == "0",
+                "dual application scope is still populated or rebound")
+
+
+def recover_dual_generation(state, generation, confirmation=None):
+    """Never sweep a peer lane or infer drain from a tag-only scan.
+
+    Initial upstream recovery deliberately requires a distinct boot. A
+    same-boot consumer's durable authoritative drain must be reconciled by
+    the separately reviewed consumer protocol; no raw assertion overrides
+    uncertainty here.
+    """
+    require(re.fullmatch(r"[0-9a-f]{32}", generation), "invalid dual recovery generation")
+    with lock(state / "admission.lock"):
+        registry = archive_live_registry(state)
+        run, row = registry["run-" + generation]
+        require(row is not None and is_dual(row) and not owner_alive(row)
+                and row["owner"][0] != BOOT, "dual recovery requires exact dead owner from a distinct boot")
+        require_dual_scope_absent(row)
+        if confirmation is not None:
+            require(confirmation.startswith(generation + ":"), "dual create confirmation differs from owned generation")
+            confirm_drained_absent(state, confirmation)
+            row = read_run(run)
+        if row.get("cleanup") == "clean":
+            require_exact_physical_absence(run, row, dict(os.environ))
+            return
+        try:
+            clean = cleanup(row, run)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            clean = False
+        row["cleanup"] = "clean" if clean else "quarantined"
+        row["failure"] = "dual coordinator exited before cleanup"
+        row_state(run, row, "incomplete")
+        require(clean, "dual generation remains quarantined")
+
+
 def require_exact_physical_absence(run, row, env):
     """Fresh independent absence proof for both live and already moved rows."""
     require_terminal_clean(row)
     validate_exact_allocations(row)
+    if is_dual(row):
+        require_dual_scope_absent(row)
     generation = row["generation"]
     require(archive_lstat(run / "work") is None
             and not list(tagged_processes(generation))
@@ -3807,7 +4202,11 @@ def exact_profile_description(value, binding):
         value.get(key) == binding[key] and type(value.get(key)) is type(binding[key]) for key in keys),
         "adapter did not acknowledge exact profile and invocation")
     profile = value["execution_profile"]
-    require(set(profile) == {"name", "workers", "schedulers", "ports"}
+    expected_fields = {"name", "workers", "schedulers", "ports"}
+    if profile.get("name") in DUAL_PORTS:
+        require_dual_ack(value, binding)
+        expected_fields |= {"lane", "requested_workers", "lane_lease"}
+    require(set(profile) == expected_fields
             and type(profile["workers"]) is int and type(profile["schedulers"]) is int
             and type(profile["ports"]) is list and all(type(port) is int for port in profile["ports"]),
             "invalid exact profile adapter acknowledgement")
@@ -3963,7 +4362,10 @@ def copy_cache(source, target, paths, *, env):
 
 def execution_guard(state, generation, timeout, row=None):
     exact = row is not None and row.get("profile") == EXACT_EIGHT
-    sampler = exact_sample if exact else sample
+    dual = row is not None and is_dual(row)
+    strong = exact or dual
+    profile_label = "dual-four" if dual else "exact-eight"
+    sampler = (lambda root: dual_host_frame(root, row, stable=False)) if dual else (exact_sample if exact else sample)
     baseline = sampler(state)
     samples = []
     next_sample = 0
@@ -3975,17 +4377,17 @@ def execution_guard(state, generation, timeout, row=None):
         try:
             return pressure_full(metrics, "memory"), pressure_full(metrics, "io")
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as error:
-            raise ExecutionLimit("exact-eight pressure telemetry is unavailable") from error
+            raise ExecutionLimit(f"{profile_label} pressure telemetry is unavailable") from error
 
     def unsafe_swap_headroom(metrics, memory_pressure, io_pressure):
         # An exception to the early swap streak is allowed only at the
         # existing admission-grade headroom and pressure boundaries.
-        return (metrics["available"] < EIGHT_MIN_AVAILABLE
+        return (metrics["available"] < (15 * GIB if dual else EIGHT_MIN_AVAILABLE)
                 or memory_pressure > 1 or io_pressure > 5)
 
     # An interval begins at its previous endpoint, including the baseline.
     # Forced checkpoints are real observations, even between periodic ticks.
-    swap_streak_unsafe = unsafe_swap_headroom(baseline, *runtime_pressure(baseline)) if exact else False
+    swap_streak_unsafe = unsafe_swap_headroom(baseline, *runtime_pressure(baseline)) if strong else False
 
     def observe(force=False):
         nonlocal next_sample, low_streak, swap_streak, pressure_streak, last_swap
@@ -3999,7 +4401,7 @@ def execution_guard(state, generation, timeout, row=None):
         interval_sample = instant >= next_sample
         measured = sampler(state)
         measured["at"] = time.time()
-        if exact:
+        if strong:
             measured["phase"] = row["state"]
         owned = list(tagged_processes(generation))
         measured["owned_processes"] = len(owned)
@@ -4011,23 +4413,28 @@ def execution_guard(state, generation, timeout, row=None):
             except (FileNotFoundError, ProcessLookupError):
                 continue
         samples.append(measured)
-        if interval_sample or not exact:
+        if interval_sample or not strong:
             next_sample = instant + 1
-        if exact:
+        if strong:
+            if dual:
+                initial, current = baseline["scope_observation"], measured["scope_observation"]
+                if (initial["scope"] != current["scope"]
+                        or current["oom"] != initial["oom"] or current["oom_kill"] != initial["oom_kill"]):
+                    raise ExecutionLimit("dual application scope changed or exceeded its hard memory budget")
             admitted = row["admission"]
             if (measured["cpus"] != admitted["cpus"] or measured["affinity"] != admitted["affinity"]
                     or measured["cpu_limits"] != admitted["cpu_limits"]):
-                raise ExecutionLimit("exact-eight CPU quota or affinity changed during execution")
+                raise ExecutionLimit(f"{profile_label} CPU quota or affinity changed during execution")
             memory_pressure, io_pressure = runtime_pressure(measured)
             pressured = memory_pressure > 1 or io_pressure > 5
             unsafe = unsafe_swap_headroom(measured, memory_pressure, io_pressure)
             swap_delta = measured["swap_out"] - baseline["swap_out"]
             if not 0 <= swap_delta < EIGHT_MAX_SWAP:
-                raise ExecutionLimit(f"exact-eight cumulative swap-out limit exceeded (delta_bytes={swap_delta})")
+                raise ExecutionLimit(f"{profile_label} cumulative swap-out limit exceeded (delta_bytes={swap_delta})")
             # The host's cumulative page-out counter must not fall. A
             # backwards observation cannot reset a positive interval streak.
             if measured["swap_out"] < last_observed_swap:
-                raise ExecutionLimit("exact-eight swap-out counter decreased during execution")
+                raise ExecutionLimit(f"{profile_label} swap-out counter decreased during execution")
             last_observed_swap = measured["swap_out"]
             swap_streak_unsafe = swap_streak_unsafe or unsafe
             if interval_sample:
@@ -4053,7 +4460,7 @@ def execution_guard(state, generation, timeout, row=None):
             elif swap_streak >= 3 and swap_streak_unsafe:
                 reason = "unsafe sustained swap-out"
             if reason is not None:
-                raise ExecutionLimit(f"exact-eight {reason} exceeded (available_bytes={measured['available']}, "
+                raise ExecutionLimit(f"{profile_label} {reason} exceeded (available_bytes={measured['available']}, "
                                      f"swap_out_delta_bytes={swap_delta}, swap_intervals={swap_streak}, "
                                      f"memory_full_avg10={memory_pressure}, io_full_avg10={io_pressure}, "
                                      f"disk_free_bytes={measured['disk_free']})")
@@ -4061,25 +4468,52 @@ def execution_guard(state, generation, timeout, row=None):
             raise ExecutionLimit("workstation memory or swap threshold exceeded")
 
     resources = {"baseline": baseline, "samples": samples}
-    if exact:
-        resources["profile"] = EXACT_EIGHT
+    if strong:
+        resources["profile"] = row["profile"]
     return observe, resources
+
+
+def dual_profile_shape(profile):
+    require(isinstance(profile, dict) and set(profile) == {
+                "name", "lane", "workers", "requested_workers", "schedulers", "ports", "lane_lease"},
+            "invalid dual adapter profile fields")
+    lane, count, requested, ports = (profile[key] for key in ("lane", "workers", "requested_workers", "ports"))
+    dual_scope_name(lane, profile["lane_lease"])
+    require(profile["name"] == DUAL_PROFILES[lane]
+            and type(count) is int and count in (2, 4)
+            and type(requested) is int and requested in (2, 4) and count <= requested
+            and type(profile["schedulers"]) is int and profile["schedulers"] == 2
+            and type(ports) is list and all(type(port) is int for port in ports)
+            and ports == list(DUAL_PORTS[DUAL_PROFILES[lane]][:count]),
+            "invalid dual adapter profile identity")
+
+
+def require_dual_ack(response, binding):
+    require(isinstance(response, dict) and all(response.get(key) == binding[key]
+            and type(response.get(key)) is type(binding[key])
+            for key in ("execution_profile", "generation", "source", "seed", "deep")),
+            "dual adapter response lacks exact lane and invocation custody")
+    dual_profile_shape(response["execution_profile"])
+    dual_profile_shape(binding["execution_profile"])
+    return response
 
 
 def execute(state, run, row, source, args, observe):
     generation = row["generation"]
     exact = row.get("profile") == EXACT_EIGHT
-    if exact:
+    dual = is_dual(row)
+    if exact or dual:
         validate_exact_allocations(row)
-        require(len(row["allocations"]) == 8, "exact-eight execution needs all eight allocations")
+        require(len(row["allocations"]) in ((8,) if exact else (2, 4)),
+                "extended execution requires its exact admitted allocations")
     evidence = private(run / "evidence")
-    if exact:
-        exact_eight_recheck(state, evidence, row, "before-execution")
+    if exact or dual:
+        (dual_recheck if dual else exact_eight_recheck)(state, evidence, row, "before-execution")
         observe(force=True)
     workspace = private(run / "work")
     control = workspace / "control"
     count = len(row["allocations"])
-    schedulers = 2 if exact else min(4, max(1, (row["admission"]["cpus"] - 2) // count))
+    schedulers = 2 if exact or dual else min(4, max(1, (row["admission"]["cpus"] - 2) // count))
     row["schedulers"] = schedulers
     row_state(run, row, "preparing")
     def spec(phase, work, name, request, env):
@@ -4090,29 +4524,36 @@ def execute(state, run, row, source, args, observe):
     if exact:
         binding["execution_profile"] = {"name": EXACT_EIGHT, "workers": 8, "schedulers": 2,
                                         "ports": list(EIGHT_PORTS)}
+    elif dual:
+        binding["execution_profile"] = {"name": row["profile"], "lane": row["lane"],
+             "workers": count, "requested_workers": row["requested_workers"], "schedulers": 2,
+             "ports": [a["port"] for a in row["allocations"]], "lane_lease": row["lane_lease"]}
     env = child_environment(generation, schedulers, workspace)
     checkout(Path(row["checkout"]), control, source, env)
     env = child_environment(generation, schedulers, control)
 
     def phase(name, request=None, database=None):
-        return run_phase([spec(name, control, name, request or {}, {**env, **(database or {})})], observe)[0]
+        response = run_phase([spec(name, control, name, request or {}, {**env, **(database or {})})], observe)[0]
+        return require_dual_ack(response, binding) if dual else response
 
     description = phase("describe")
-    settings = exact_profile_description(description, binding) if exact else adapter_description(description)
-    if exact:
-        exact_eight_recheck(state, evidence, row, "post-describe")
+    settings = exact_profile_description(description, binding) if exact or dual else adapter_description(description)
+    if exact or dual:
+        (dual_recheck if dual else exact_eight_recheck)(state, evidence, row, "post-describe")
         observe(force=True)
     paths = settings["cache_paths"]
     for path in paths:
         require(not (control / path).exists() and not (control / path).is_symlink(),
                 "cache root overlays tracked or existing project state")
     key = cache_signature(control, args.adapter, settings, env)
+    if dual:
+        key = digest([key, "dual-four-v1", "1.5.0"])
     row["cache"] = prepare_cache(private(state / "cache"), control, key, paths,
                                  lambda: phase("prepare"), args.cold, env)
     inputs = private(workspace / "inputs")
     copy_cache(control, inputs, paths, env=env)
-    if exact:
-        exact_eight_recheck(state, evidence, row, "before-databases")
+    if exact or dual:
+        (dual_recheck if dual else exact_eight_recheck)(state, evidence, row, "before-databases")
         observe(force=True)
     databases = []
     for allocation in row["allocations"]:
@@ -4122,7 +4563,8 @@ def execute(state, run, row, source, args, observe):
     discovered = phase("discover", {"allocation": row["allocations"][0]["identity"]}, databases[0])
     units = inventory(discovered.get("units"))
     require(len(units) >= count, "adapter has fewer independent units than admitted workers")
-    timing_key = [key, schedulers, EXACT_EIGHT] if exact else [key, schedulers]
+    timing_key = ([key, schedulers, row["profile"], count] if dual
+                  else [key, schedulers, EXACT_EIGHT] if exact else [key, schedulers])
     history_path = private(state / "timings") / f"{digest(timing_key)}.json"
     weights, _ = weights_and_history(history_path, units)
     shards = allocate(weights, count)
@@ -4143,6 +4585,8 @@ def execute(state, run, row, source, args, observe):
     row_state(run, row, "running")
     results = run_phase(commands, observe)
     for number, (result, shard, allocation) in enumerate(zip(results, shards, row["allocations"]), 1):
+        if dual:
+            require_dual_ack(result, binding)
         verify_shard(result, generation, source, number, allocation["identity"], shard)
     require(not list(tagged_processes(generation)) and not list(adopted_processes()),
             "an adapter left an owned process after exit")
@@ -4173,6 +4617,11 @@ def main(argv):
     workers = parser.add_mutually_exclusive_group()
     workers.add_argument("--workers", type=int, choices=(1, 2, 4), help="upper bound (default four)")
     workers.add_argument("--exact-workers", type=int, choices=(8,), help="explicit exclusive exact-eight profile")
+    parser.add_argument("--dual-lane", choices=("dot", "shared"),
+                        help="explicit independently coordinated two-or-four worker lane")
+    parser.add_argument("--lane-lease", help="exact already-authorized consumer lane lease identity")
+    parser.add_argument("--recover-dual-generation", metavar="GENERATION",
+                        help="with --recover, reconcile only the exact dual lane after a distinct boot")
     parser.add_argument("--wait", type=int, default=180, help="maximum admission wait in seconds")
     parser.add_argument("--timeout", type=int, default=3600, help="maximum execution time in seconds")
     parser.add_argument("--cold", action="store_true", help="prepare fresh inputs without deleting the cache")
@@ -4190,6 +4639,14 @@ def main(argv):
     require(sum((bool(args.adapter), args.recover, args.archive_clean_profiles)) == 1,
             "select an adapter, --recover or --archive-clean-profiles")
     require(args.exact_workers is None or bool(args.adapter), "exact workers require an adapter")
+    require(args.recover_dual_generation is None or args.recover,
+            "scoped dual generation recovery requires --recover")
+    require((args.dual_lane is None and args.lane_lease is None)
+            or (args.dual_lane is not None and args.lane_lease is not None and bool(args.adapter)
+                and args.exact_workers is None and args.workers in (None, 2, 4)),
+            "dual lane requires exact consumer custody and two or four workers")
+    if args.dual_lane:
+        dual_scope_name(args.dual_lane, args.lane_lease)
     require(ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0 and hasattr(os, "pidfd_open"),
             "verification requires Linux process supervision")
     signal.signal(signal.SIGINT, cancelled)
@@ -4204,16 +4661,29 @@ def main(argv):
         print(f"Preserved {count} clean exact-profile verification record(s) for rollback.")
         return 0
     if args.recover:
+        if args.recover_dual_generation is not None:
+            with profile_operation(home, shared=True):
+                recover_dual_generation(state, args.recover_dual_generation, args.confirm_drained_absent)
+            print("Scoped dual verification recovery complete.")
+            return 0
         with lock(state / "admission.lock"):
             if args.confirm_drained_absent is not None:
+                generation = args.confirm_drained_absent.split(":", 1)[0]
+                require(re.fullmatch(r"[0-9a-f]{32}", generation), "invalid generation confirmation")
+                target = read_run(state / f"run-{generation}")
+                require(not is_dual(target), "dual create confirmation requires scoped dual recovery")
                 confirm_drained_absent(state, args.confirm_drained_absent)
             active = reconcile(state, None)
-            require(not any(row.get("cleanup") == "quarantined" for row in active),
-                    "owned resources remain quarantined")
+            require(not any(row.get("cleanup") == "quarantined"
+                            or (is_dual(row) and not owner_alive(row)) for row in active),
+                    "owned resources remain quarantined or dual recovery is required")
         print("Verification recovery complete.")
         return 0
     if args.exact_workers is not None:
         with profile_operation(home):
+            return run_verification(args, state)
+    if args.dual_lane is not None:
+        with profile_operation(home, shared=True):
             return run_verification(args, state)
     return run_verification(args, state)
 
@@ -4233,12 +4703,23 @@ def run_verification(args, state):
            "source": source, "allocations": [], "cleanup": "pending"}
     if args.exact_workers is not None:
         row.update(profile=EXACT_EIGHT, seed=args.seed, deep=args.deep, schedulers=2)
-    row_state(run, row, "planned")
+    if args.dual_lane is not None:
+        row.update(profile=DUAL_PROFILES[args.dual_lane], lane=args.dual_lane, lane_lease=args.lane_lease,
+                   requested_workers=args.workers or 4, seed=args.seed, deep=args.deep, schedulers=2)
+        row["scope"] = dual_owner_scope(row)["scope"]
+        # Compatibility barrier precedes every extended dual record, even a
+        # planned record. Older in-flight runs are never interrupted.
+        with lock(state / "admission.lock"):
+            mark_profile_records(state)
+            row_state(run, row, "planned")
+    else:
+        row_state(run, row, "planned")
     terminal = "failed"
     exit_code = 1
     resources = None
     try:
-        pressure = exact_eight_preflight(state, run) if args.exact_workers is not None else None
+        pressure = (dual_preflight(state, run, row) if is_dual(row)
+                    else exact_eight_preflight(state, run) if args.exact_workers is not None else None)
         admission_deadline = time.monotonic() + args.wait
         with lock(state / "admission.lock", wait=args.wait):
             check_cancelled()

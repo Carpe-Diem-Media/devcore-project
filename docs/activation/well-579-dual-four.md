@@ -1,0 +1,118 @@
+# WELL-579: coordinated dual-four verification (private source candidate)
+
+This proposed DevCore 1.5.0 engine is not an installation, activation, or
+qualification of simultaneous NewYou verification. It requires the separately
+reviewed NewYou consumer's generation-bound two-lane lease, atomic migration
+barrier, and bounded whole-operation application scope. Existing T3 runs and
+the installed executable must not be changed while they hold old authority.
+
+## Interface
+
+The supported consumer invokes exactly one of:
+
+- `verify --adapter <tracked-executable> --dual-lane dot --lane-lease <32hex> --workers 2|4 ...`
+- `verify --adapter <tracked-executable> --dual-lane shared --lane-lease <32hex> --workers 2|4 ...`
+
+Four is an upper limit; the allocator may select exactly two before work starts
+if aggregate pressure or the fixed ordered port prefix cannot support four.
+It never starts one, changes lanes or pools, retries after runtime failure, or
+treats a deferred admission as successful verification. The caller owns its
+explicit mode and the scope's complete lifetime; raw standalone invocation,
+copied legacy executables, caller-supplied database endpoints, and uncoordinated
+legacy access concurrent with these lanes are outside this contract.
+
+Before any heavy candidate preparation, the upgraded consumer must atomically
+reserve the lane's requested application envelope (and anticipated database
+budget) under the original common lease's physical inode. This is a requirement
+for consumer adoption: upstream engine reservation alone does not protect work
+done before the engine is launched or after its terminal engine record. The
+consumer must retain its charge until preparation, application and owned process
+drain are independently complete. The engine then also uses its existing
+canonical short admission mutex and registry, never an alternate registry.
+
+| Lane | Fixed ordered disposable PostgreSQL pool |
+| --- | --- |
+| Dot | 55800–55803 |
+| T3/shared | 55810–55813 |
+
+Legacy 55434–55437 and exact-eight 55680–55687 are not dual pools. Dot persistent
+DEV/TEST 55820/55821, the existing protected ports, and all provider/campaign
+endpoints are excluded. Each canonical allocation is a unique identity bound
+to a single loopback-only Docker ID and generation.
+
+The consumer places the complete scoped application operation in
+`newyou-dual-{lane}-{lease}.scope`, an actual cgroup-v2 user scope. Its requested
+two-worker profile has 4 GiB memory maximum / 3.5 GiB high and 4 CPU equivalents;
+the four-worker request has 5.5 GiB maximum / 5 GiB high and 8 CPU equivalents.
+Both forbid the scope's own swap. Each admitted PostgreSQL container receives
+a 512 MiB memory/no swap hard envelope and 0.4 CPU equivalents. The engine
+checks these actual limits rather than accepting a metadata claim, and binds
+the scope's actual owner, name, inode and device. Each BEAM worker uses two
+schedulers.
+
+The aggregate admission model reserves 8 GiB host headroom, 4 host CPU
+equivalents, the full requested application caps and admitted actual database
+caps. Approximate aggregate minimums: 2+2 explicitly requested = 18 GiB and
+13.6 CPUs; 4+4 = 23 GiB and 23.2 CPUs, rounded up for integer host CPU capacity.
+A four-worker request admitted at two retains the larger application budget.
+Only resident anonymous memory observed in the same exact disjoint application
+scopes at both ends of the sample may be credited back against remaining
+headroom. No guessed PostgreSQL/page-cache credit, overlapping scope, stale
+affinity, or arbitrary environment claim is accepted. The host reserve remains
+an uncredited hard floor. Initial observation spans 120 seconds; reservation,
+pre-execution, post-describe and pre-database checks read actual pressure and
+aggregate capacity. During execution the hard/cumulative swap and pressure
+guards remain, with a conservative high-headroom condition for the early
+swap-interval exception. Application OOM/kill event changes fail the run.
+These are conservative operational limits, not proof of daily performance
+or a hostile same-UID security boundary.
+
+Each adapter phase (describe, prepare, discover, gates, shard, verify) echoes
+the exact source, generation, seed, deep and closed execution profile:
+`name` (dual-four-dot or dual-four-shared), `lane`, `workers` (2 or 4 actual),
+`requested_workers` (2 or 4), `schedulers` (2), `ports` (exact fixed prefix),
+and `lane_lease` (32 lowercase hex). The consumer must authenticate this from
+its own durable generation/lease/actual scope, not caller-provided environment.
+All existing exact inventory, test coverage, private work copies, exact
+database marker, cleanup and timing publication checks remain.
+
+Immutable cache keys are additionally versioned for the dual profile; neither
+lane shares writable builds, worktrees, databases, test results or timing
+records. Compatible cache payloads use existing verified manifests/key locks
+and separately copied/reflinked per-run work. Actual profile and selected
+worker count bind timing history.
+
+## Mixing, recovery, rollback, and acceptance
+
+The old installer/archive operation lock is held shared by dual engines and
+exclusive for installation or exact-eight operations. The existing canonical
+admission mutex serializes actual allocation; legacy or exact-eight active
+allocations and unresolved dead/quarantined rows prevent dual work. The
+rollback marker precedes even planned dual engine records; no new helper
+overwrites old registry evidence. The consumer migration is additionally
+required to replace the old accepted common journal with a deliberately
+unsupported schema under its original exclusive inode before authorizing
+shared ownership. Old supported NewYou work must fail closed even before an
+allocation exists; an arbitrary copied old standalone binary is not covered.
+
+A failed/unknown operation retains its exact record/charge. Generic engine
+recovery never sweeps a dual lane or releases its dead owner. Initial engine
+scoped recovery is deliberately restrictive: `--recover --recover-dual-generation
+<generation>` requires a distinct boot and exact physical evidence. It never
+claims a missing generation or same-boot tag absence provided authoritative
+drain. The consumer's reviewed durable same-boot drain/recovery path must
+prove exact whole-operation process, peer, disposable scope, Docker create and
+port custody; until that exists, uncertainty prevents further dual admission.
+Archive/rollback requires every live and archived extended record to be
+terminal, dead owner, exact scope unpopulated or absent, and physical resources
+actually absent under the original locks. It is not a manual marker deletion.
+
+Before actual activation: independent source review, isolated release/pin and
+legacy-reader rollback tests, new consumer lease and capacity migration,
+separate exact worker and persistent database identity guards, combined
+mock/subprocess fail-closed tests, and a genuine staged 2+2, 4+2 and 4+4 run
+against normal T3 activity. Each lane must retain its independent exact
+source/base/tree/generation/seed/deep/coverage and physical cleanup receipt.
+Measure total elapsed throughput, both lanes' CPU/memory/swap/pressure,
+actual allocations and cap behavior versus a matched ordinary four reference.
+No synthetic evidence is an observed simultaneous production readiness claim.
