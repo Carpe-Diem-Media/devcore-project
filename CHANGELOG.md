@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.5.0, private source candidate
+
+- Add explicit Dot/shared dual-four profile with one canonical aggregate
+  admission authority, distinct fixed disposable pools, actual application
+  scope and database resource budgets, typed per-phase custody, and
+  scoped fail-closed recovery. Workstation activation remains blocked on
+  the independently reviewed project lease migration and real concurrency
+  qualification. Ordinary and exact-eight profile behavior is preserved.
+
 ## 1.4.1, unreleased
 
 - Make the exact-eight early swap-interval guard sensitive to the existing
