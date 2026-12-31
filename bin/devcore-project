@@ -3235,10 +3235,16 @@ def require_dual_consumer(row, args):
     for pid in (owner[1],os.getpid()):
         consumer_held_lock(common,pid,fds[0],"READ")
         consumer_held_lock(root/"dual-four-v1"/(lane+".lock"),pid,fds[1],"WRITE")
+    focus=record.get("focus")
+    prefix=["mise","exec","--","devcore-project","run","test","--","mix","test"]
+    require(isinstance(focus,list) and 0<len(focus)<=100 and all(isinstance(argv,list)
+            and 0<len(argv)<=100 and all(isinstance(arg,str) and 0<len(arg)<=4096 and "\x00" not in arg
+                                          for arg in argv) for argv in focus),"invalid exact consumer focused commands")
+    required_focus=[index for index,argv in enumerate(focus) if argv[:len(prefix)]==prefix]
     require(strict_consumer_json(record_path)==record and strict_consumer_json(root/"full-lease.json")==mode
             and process_identity(owner[1])==owner and process_identity(os.getpid())==row["owner"],
             "dual consumer authority changed during validation")
-    return {"mode":mode["mode"],"engine_pin":pin}
+    return {"mode":mode["mode"],"engine_pin":pin,"requested_focus_indices":required_focus}
 
 
 def reject_ordinary_during_dual_mode():
@@ -3506,14 +3512,17 @@ def dual_admission_choice(state, row, active, pressure):
 
 
 def dual_recheck(state, evidence, row, phase):
-    require(phase in ("before-execution", "post-describe", "before-databases"), "invalid dual capacity stage")
+    require(phase in ("before-execution", "post-describe", "before-databases")
+            or re.fullmatch(r"before-focus-[0-9]{1,3}",phase),"invalid dual capacity stage")
     result = {"profile": row["profile"], "generation": row["generation"], "phase": phase, "accepted": False}
     try:
         with lock(state / "admission.lock"):
             registry = archive_live_registry(state)
             active = [item for _, item in registry.values() if item is not None and item["cleanup"] != "clean"]
             registered = [item for item in active if item["generation"] == row["generation"]]
-            require(len(registered) == 1 and registered[0]["allocations"] == row["allocations"],
+            require(len(registered) == 1 and registered[0]["allocations"] == row["allocations"]
+                    and registered[0].get("focus_allocations")==row.get("focus_allocations")
+                    and registered[0].get("focus_indices")==row.get("focus_indices"),
                     "dual reservation changed")
             peers = dual_peer_rows(row, active)
             require(peers is not None, "dual peer reservation/cleanup differs")
@@ -3536,6 +3545,62 @@ def profile_ports(row):
     profile = row.get("profile")
     require(profile is None or profile in EXACT_PROFILE_PORTS, "unknown exact verification profile")
     return PORTS if profile is None else EXACT_PROFILE_PORTS[profile]
+
+
+def focus_indices(value):
+    require(isinstance(value,list) and len(value)<=100
+            and all(type(index) is int and 0<=index<100 for index in value)
+            and value==sorted(set(value)),"invalid dual focused TEST inventory")
+    return value
+
+
+def registered_allocations(row):
+    # Focus IDs share an already-reserved lane port sequentially, not an
+    # additional worker slot. They remain distinct lifecycle/evidence rows.
+    return [*row.get("focus_allocations",[]),*row["allocations"]] if is_dual(row) else row["allocations"]
+
+
+def validate_focus_allocations(row):
+    requested=focus_indices(row.get("requested_focus_indices"))
+    records=row.get("focus_allocations")
+    indices=row.get("focus_indices")
+    if indices is None:
+        require(records is None and row.get("state")!="completed",
+                "completed dual generation lacks explicit focus inventory")
+        return
+    focus_indices(indices)
+    require(indices==requested,"adapter focused inventory differs from exact consumer authority")
+    require(isinstance(records,list) and len(records)==len(indices)
+            and [item.get("focus_index") for item in records]==indices,"dual focused allocation inventory differs")
+    require((not records or row["allocations"]) and
+            len({item["identity"] for item in registered_allocations(row)})==len(registered_allocations(row))
+            and len({item["id"] for item in registered_allocations(row) if item["id"] is not None})==
+                sum(item["id"] is not None for item in registered_allocations(row)),
+            "dual focus/canonical custody overlaps")
+    prior_clean=True
+    for index,item in zip(indices,records):
+        clean=item.get("focus_clean")
+        receipt=item.get("focus_receipt_sha256")
+        require(type(item.get("focus_index")) is int and type(item.get("port")) is int
+                and item["port"]==row["allocations"][0]["port"]
+                and item["name"]==f"dc-verify-{row['generation']}-focus-{index}-{item['port']}"
+                and isinstance(item.get("identity"),str) and re.fullmatch(r"[0-9a-f]{32}",item["identity"])
+                and (item["id"] is None or (isinstance(item["id"],str) and re.fullmatch(r"[0-9a-f]{64}",item["id"])))
+                and item.get("creation") in ("not-submitted","uncertain","verified","absent")
+                and type(clean) is bool and type(item.get("cleanup_intent",False)) is bool
+                and (receipt is None or (isinstance(receipt,str) and re.fullmatch(r"[0-9a-f]{64}",receipt)))
+                and (not clean or (item["creation"]=="absent" and item["id"] is not None
+                                   and isinstance(item.get("pg_scope"),dict) and receipt is not None)),
+                "invalid exact dual focus allocation identity")
+        # Prior focus must finish physically clean before a later focus
+        # uses the same port; canonical creation starts only after all.
+        require(prior_clean or (item["creation"]=="not-submitted" and item["id"] is None),
+                "overlapping dual focused allocations")
+        prior_clean=clean
+    require(prior_clean or all(a["creation"]=="not-submitted" and a["id"] is None for a in row["allocations"]),
+            "canonical database creation before focused cleanup")
+    if row.get("state")=="completed":
+        require(all(item["focus_clean"] for item in records),"completed dual focus cleanup incomplete")
 
 
 def validate_exact_allocations(row):
@@ -3565,6 +3630,8 @@ def validate_exact_allocations(row):
         counts = (0, len(ports))
     require(isinstance(allocations, list) and len(allocations) in counts,
             "exact profile allocation count differs")
+    if is_dual(row):
+        validate_focus_allocations(row)
     if not allocations:
         require(row.get("state") not in ("admitted", "preparing", "running", "verifying", "completed"),
                 "exact profile has no admitted allocations")
@@ -3583,7 +3650,7 @@ def validate_exact_allocations(row):
                     for a in allocations),
             "invalid exact profile allocation identity or port")
     if is_dual(row) and row.get("state")=="completed":
-        for a in allocations:
+        for a in registered_allocations(row):
             pg=a.get("pg_scope")
             require(isinstance(pg,dict) and set(pg)=={"owner","relative","device","inode","oom","oom_kill"}
                     and isinstance(pg["owner"],list) and len(pg["owner"])==3 and isinstance(pg["relative"],str)
@@ -3846,8 +3913,18 @@ def create_database(row, allocation, settings, run, env, observe):
             and allocation["port"] not in PROTECTED_PORTS, "unapproved disposable database port")
     if row.get("profile") is not None:
         validate_exact_allocations(row)
-        require(allocation in row["allocations"] and allocation["id"] is None
+        require(allocation in registered_allocations(row) and allocation["id"] is None
                 and allocation["creation"] == "not-submitted", "invalid exact profile database creation")
+        if is_dual(row):
+            focus=row.get("focus_allocations",[])
+            if allocation in focus:
+                index=focus.index(allocation)
+                require(all(a["focus_clean"] for a in focus[:index])
+                        and all(a["creation"]=="not-submitted" and a["id"] is None for a in row["allocations"]),
+                        "dual focus creation before previous focus clean or after canonical creation")
+            else:
+                require("focus_indices" in row and all(a["focus_clean"] for a in focus),
+                        "canonical allocation cannot precede fresh focus cleanup")
     marker = settings["marker"] + ":" + allocation["identity"]
     role, name = settings["role"], settings["database"]
     admin = run / (allocation["name"] + ".admin")
@@ -3936,6 +4013,49 @@ def verify_ownership(info, generation, allocation, *, exact_name=False):
                 "dual container name/id/allocation differs")
 
 
+def cleanup_allocation(row, allocation, run, env, remaining):
+    generation=row["generation"]
+    creation = allocation.get("creation")
+    if creation in ("not-submitted", "absent"):
+        (run / (allocation["name"] + ".admin")).unlink(missing_ok=True)
+        return True
+    identifier = allocation["id"]
+    if identifier is not None:
+        info = container_info(identifier, env, remaining())
+    else:
+        # A missing name or label is only a snapshot, never proof that
+        # a create request lost by the client cannot commit later.
+        matches = owned_containers(allocation, env, remaining())
+        require(len(matches) <= 1, "multiple containers claim one allocation")
+        if not matches:
+            return False
+        info = matches[0]
+    if info is not None:
+        verify_ownership(info, generation, allocation,exact_name=is_dual(row))
+        identifier = info["Id"]
+        allocation["id"] = identifier
+        # Persist the exact ID before attempting removal so recovery
+        # can prove absence if interrupted after Docker removes it.
+        save(run / "state.json", row)
+        command((*DOCKER, "rm", "-fv", identifier), env=env, timeout=remaining())
+        require(container_info(identifier, env, remaining()) is None, "owned container still exists")
+    if creation is not None:
+        require(not owned_containers(allocation, env, remaining()), "allocation label still present")
+    (run / (allocation["name"] + ".admin")).unlink(missing_ok=True)
+    allocation["creation"] = "absent"
+    save(run / "state.json", row)
+    return True
+
+
+def prove_dual_allocation_absence(row,allocation,env,remaining):
+    cid=allocation["id"]
+    require((cid is None or container_info(cid,env,remaining()) is None)
+            and not docker_inventory(f"name=^/{allocation['name']}$",env,remaining())
+            and not owned_containers(allocation,env,remaining()),
+            "dual generation allocation still present")
+    require_dual_pg_absence(allocation,owner_boot=row["owner"][0])
+
+
 def cleanup(row, run, deadline=None):
     if row.get("profile") is not None:
         validate_exact_allocations(row)
@@ -3944,7 +4064,7 @@ def cleanup(row, run, deadline=None):
     if row["owner"][0] == BOOT:
         # A dead coordinator may have submitted Docker create before recording
         # its ID. Let that exact client resolve before looking for its name.
-        if not own and any(allocation["id"] is None for allocation in row["allocations"]):
+        if not own and any(allocation["id"] is None for allocation in registered_allocations(row)):
             until = min(time.monotonic() + 15, deadline or float("inf"))
             while any(docker_create(identity[1]) for identity in tagged_processes(generation)):
                 if time.monotonic() >= until:
@@ -3959,54 +4079,20 @@ def cleanup(row, run, deadline=None):
         timeout = min(20, deadline - time.monotonic()) / 2
         require(timeout > 0, "recovery deadline reached")
         return timeout
-    unresolved = False
-    for allocation in row["allocations"]:
-        creation = allocation.get("creation")
-        if creation in ("not-submitted", "absent"):
-            (run / (allocation["name"] + ".admin")).unlink(missing_ok=True)
-            continue
-        identifier = allocation["id"]
-        if identifier is not None:
-            info = container_info(identifier, env, remaining())
-        else:
-            # A missing name or label is only a snapshot, never proof that
-            # a create request lost by the client cannot commit later.
-            matches = owned_containers(allocation, env, remaining())
-            require(len(matches) <= 1, "multiple containers claim one allocation")
-            if not matches:
-                unresolved = True
-                continue
-            info = matches[0]
-        if info is not None:
-            verify_ownership(info, generation, allocation,exact_name=is_dual(row))
-            identifier = info["Id"]
-            allocation["id"] = identifier
-            # Persist the exact ID before attempting removal so recovery
-            # can prove absence if interrupted after Docker removes it.
-            save(run / "state.json", row)
-            command((*DOCKER, "rm", "-fv", identifier), env=env, timeout=remaining())
-            require(container_info(identifier, env, remaining()) is None, "owned container still exists")
-        if creation is not None:
-            require(not owned_containers(allocation, env, remaining()), "allocation label still present")
-        (run / (allocation["name"] + ".admin")).unlink(missing_ok=True)
-        allocation["creation"] = "absent"
-        save(run / "state.json", row)
+    unresolved=False
+    for allocation in registered_allocations(row):
+        if not cleanup_allocation(row,allocation,run,env,remaining):
+            unresolved=True
     if unresolved:
         return False
-    if is_dual(row) and row["allocations"]:
-        # Check every assigned member, including proven not-submitted rows.
-        # No terminal-clean state before independent exact label/name/ID and
-        # loopback absence of the entire generation.
-        for allocation in row["allocations"]:
-            cid=allocation["id"]
-            require((cid is None or container_info(cid,env,remaining()) is None)
-                    and not docker_inventory(f"name=^/{allocation['name']}$",env,remaining())
-                    and not owned_containers(allocation,env,remaining()),
-                    "dual generation allocation still present")
-            require_dual_pg_absence(allocation,owner_boot=row['owner'][0])
+    if is_dual(row) and registered_allocations(row):
+        # Focus and canonical IDs are distinct even when their port is
+        # reused sequentially. Terminal cleanup verifies all retained IDs.
+        for allocation in registered_allocations(row):
+            prove_dual_allocation_absence(row,allocation,env,remaining)
         ports=available_ports(set(),profile_ports(row))
         require(not docker_inventory(f"label={LABEL}={generation}",env,remaining())
-                and all(a["port"] in ports for a in row["allocations"]),
+                and all(a["port"] in ports for a in registered_allocations(row)),
                 "dual generation label or port still occupied")
     temporary = run / "work"
     if temporary.exists():
@@ -4059,9 +4145,10 @@ def confirm_drained_absent(state, target):
             "port is outside the recorded verification profile")
     require(row["cleanup"] == "quarantined" and not owner_alive(row)
             and not list(tagged_processes(generation)), "allocation is not an abandoned quarantine")
-    allocation = next((item for item in row["allocations"] if item["port"] == port), None)
-    require(allocation is not None and allocation["id"] is None
-            and allocation.get("creation") in (None, "uncertain"), "allocation is not an unresolved create")
+    matching=[item for item in registered_allocations(row) if item["port"]==port and item["id"] is None
+              and item.get("creation") in (None,"uncertain")]
+    require(len(matching)==1,"allocation is not a unique unresolved create")
+    allocation=matching[0]
     env = dict(os.environ)
     require(not owned_containers(allocation, env, 20)
             and not docker_inventory(f"label={LABEL}={generation}", env, 20)
@@ -4390,7 +4477,7 @@ def require_exact_physical_absence(run, row, env):
             and not list(tagged_processes(generation))
             and not docker_inventory(f"label={LABEL}={generation}", env, 20),
             "exact profile still owns execution resources")
-    for allocation in row["allocations"]:
+    for allocation in registered_allocations(row):
         if is_dual(row):
             require_dual_pg_absence(allocation,owner_boot=row['owner'][0])
         identifier = allocation["id"]
@@ -4747,8 +4834,9 @@ def execution_guard(state, generation, timeout, row=None):
                 # Existing exact Docker allocation is verified against its
                 # actual cgroup and process on each bounded interval. Before
                 # the post-start proof, no credential or app task is allowed.
-                for allocation in row["allocations"]:
-                    if allocation.get("pg_scope") is not None and allocation["creation"]=="verified":
+                for allocation in registered_allocations(row):
+                    if (allocation.get("pg_scope") is not None and allocation["creation"]=="verified"
+                        and not allocation.get("cleanup_intent",False)):
                         dual_pg_scope(allocation)
             admitted = row["admission"]
             if (measured["cpus"] != admitted["cpus"] or measured["affinity"] != admitted["affinity"]
@@ -4827,6 +4915,57 @@ def require_dual_ack(response, binding):
     return response
 
 
+def bind_focus_inventory(row,expected):
+    expected=focus_indices(expected)
+    require(is_dual(row) and "focus_indices" not in row and row["allocations"],
+            "dual focus inventory already assigned or not admitted")
+    require(expected==row["requested_focus_indices"],"adapter omitted or altered required consumer focus")
+    row["focus_indices"]=expected
+    row["focus_allocations"]=[dict(focus_index=index,port=row["allocations"][0]["port"],
+          identity=uuid.uuid4().hex,id=None,creation="not-submitted",focus_clean=False,focus_receipt_sha256=None,
+          name=f"dc-verify-{row['generation']}-focus-{index}-{row['allocations'][0]['port']}") for index in expected]
+    validate_exact_allocations(row)
+
+
+def execute_dual_focuses(state,evidence,row,run,workspace,inputs,paths,env,settings,phase,observe):
+    generation=row["generation"]
+    source=row["source"]
+    for allocation in row["focus_allocations"]:
+        index=allocation["focus_index"]
+        stage=f"before-focus-{index}"
+        dual_recheck(state,evidence,row,stage)
+        require(phase("capacity",{"stage":stage},evidence_name="capacity-"+stage).get("status")=="accepted",
+                "consumer whole-operation focus capacity not accepted")
+        focus_work=workspace/f"focus-{index}"
+        checkout(Path(row["checkout"]),focus_work,source,env)
+        copy_cache(inputs,focus_work,paths,env=env)
+        require(phase("capacity",{"stage":f"before-focus-db-{index}"},evidence_name=f"capacity-before-focus-db-{index}").get("status")=="accepted",
+                "consumer whole-operation focus database capacity not accepted")
+        database=create_database(row,allocation,settings,run,env,observe)
+        observe(force=True)
+        result=phase("focus",{"focus_index":index,"allocation":allocation["identity"]},database,
+                     work=focus_work,evidence_name=f"focus-{index}")
+        require(result.get("status")=="passed" and type(result.get("focus_index")) is int
+                and result["focus_index"]==index and result.get("allocation")==allocation["identity"],
+                "dual focused result does not bind the separate allocation")
+        require(not list(tagged_processes(generation)) and not list(adopted_processes()),
+                "focused adapter left owned descendants before cleanup")
+        allocation["cleanup_intent"]=True
+        save(run/"state.json",row)
+        require(cleanup_allocation(row,allocation,run,env,lambda:20),
+                "focused allocation cleanup unresolved")
+        prove_dual_allocation_absence(row,allocation,env,lambda:20)
+        require(not docker_inventory(f"label={LABEL}={generation}",env,20)
+                and allocation["port"] in available_ports(set(),profile_ports(row)),
+                "focused generation/port not physically absent")
+        shutil.rmtree(focus_work)
+        with (evidence/f"focus-{index}"/"output.json").open("rb") as stream:
+            allocation["focus_receipt_sha256"]=hashlib.file_digest(stream,"sha256").hexdigest()
+        allocation["focus_clean"]=True
+        validate_exact_allocations(row)
+        save(run/"state.json",row)
+
+
 def execute(state, run, row, source, args, observe):
     generation = row["generation"]
     exact = row.get("profile") == EXACT_EIGHT
@@ -4861,12 +5000,17 @@ def execute(state, run, row, source, args, observe):
     checkout(Path(row["checkout"]), control, source, env)
     env = child_environment(generation, schedulers, control)
 
-    def phase(name, request=None, database=None):
-        response = run_phase([spec(name, control, name, request or {}, {**env, **(database or {})})], observe)[0]
+    def phase(name, request=None, database=None, *, work=None, evidence_name=None):
+        target=control if work is None else work
+        stage_env=env if work is None else child_environment(generation,schedulers,target)
+        response = run_phase([spec(name,target,evidence_name or name,request or {},{**stage_env,**(database or {})})],observe)[0]
         return require_dual_ack(response, binding) if dual else response
 
     description = phase("describe")
     settings = exact_profile_description(description, binding) if exact or dual else adapter_description(description)
+    if dual:
+        bind_focus_inventory(row,settings.pop("focus_indices",None))
+        save(run/"state.json",row)
     if exact or dual:
         (dual_recheck if dual else exact_eight_recheck)(state, evidence, row, "post-describe")
         observe(force=True)
@@ -4881,9 +5025,14 @@ def execute(state, run, row, source, args, observe):
                                  lambda: phase("prepare"), args.cold, env)
     inputs = private(workspace / "inputs")
     copy_cache(control, inputs, paths, env=env)
+    if dual:
+        execute_dual_focuses(state,evidence,row,run,workspace,inputs,paths,env,settings,phase,observe)
     if exact or dual:
         (dual_recheck if dual else exact_eight_recheck)(state, evidence, row, "before-databases")
         observe(force=True)
+    if dual:
+        require(phase("capacity",{"stage":"before-canonical-db"},evidence_name="capacity-before-canonical-db").get("status")=="accepted",
+                "consumer whole-operation canonical capacity not accepted")
     databases = []
     for allocation in row["allocations"]:
         observe()
@@ -4920,8 +5069,11 @@ def execute(state, run, row, source, args, observe):
     require(not list(tagged_processes(generation)) and not list(adopted_processes()),
             "an adapter left an owned process after exit")
     row_state(run, row, "verifying")
-    verdict = phase("verify", {"units": units, "shards": shards,
-                               "allocations": [item["identity"] for item in row["allocations"]]})
+    verify_request={"units":units,"shards":shards,"allocations":[item["identity"] for item in row["allocations"]]}
+    if dual:
+        verify_request["focus_allocations"]=[{"index":item["focus_index"],"identity":item["identity"],
+                "receipt_sha256":item["focus_receipt_sha256"]} for item in row["focus_allocations"]]
+    verdict=phase("verify",verify_request)
     require(verdict.get("status") == "complete" and verdict.get("source") == source
             and verdict.get("generation") == generation, "adapter did not verify this execution")
     postgres = []
@@ -5047,6 +5199,7 @@ def run_verification(args, state):
         authority=require_dual_consumer(row,args)
         row["consumer_mode"]=authority["mode"]
         row["engine_pin"]=authority["engine_pin"]
+        row["requested_focus_indices"]=authority["requested_focus_indices"]
         # Compatibility barrier precedes every extended dual record, even a
         # planned record. Older in-flight runs are never interrupted.
         with lock(state / "admission.lock"):

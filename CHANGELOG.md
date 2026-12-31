@@ -8,6 +8,11 @@
   scoped fail-closed recovery. Workstation activation remains blocked on
   the independently reviewed project lease migration and real concurrency
   qualification. Ordinary and exact-eight profile behavior is preserved.
+- Keep ticket-scoped dual Mix work in fresh individually owned disposable
+  allocations and private workspaces, with complete physical cleanup and
+  exact retained evidence before canonical shard databases can be created.
+  Bind the required focus inventory to the consumer reservation and obtain
+  whole-operation capacity evidence before each focus and canonical setup.
 
 ## 1.4.1, unreleased
 
