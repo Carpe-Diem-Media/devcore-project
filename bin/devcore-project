@@ -3,7 +3,7 @@ set -euo pipefail
 set +x
 umask 077
 
-VERSION="1.5.0"
+VERSION="1.5.1"
 PROGRAM="devcore-project"
 
 CENTRAL_DIR="${DEVCORE_CONFIG_DIR:-$HOME/.config/dev-core}"
@@ -2719,6 +2719,12 @@ DUAL_PG_CPU_MILLI = 400
 DUAL_HOST_MEMORY = 8 * GIB
 DUAL_HOST_CPU_MILLI = 4000
 DUAL_MIN_DISK = 15 * GIB
+DUAL_ENGINE_VERSION = "1.5.1"
+DUAL_PAGING_HIGH = 15 * GIB
+DUAL_PAGING_PRELAUNCH_MAX = 48 * MIB
+DUAL_PAGING_DIVISOR = 500
+DUAL_PAGING_INTERVAL_MIN = 4.5
+DUAL_PAGING_INTERVAL_MAX = 6.0
 DUAL_CGROUP = Path("/sys/fs/cgroup")
 BOOT = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 CANCELLED = False
@@ -3195,7 +3201,7 @@ def require_dual_consumer(row, args):
             and mode.get("kind")=="newyou-dual-four-v1" and mode.get("phase")=="active"
             and re.fullmatch(r"[0-9a-f]{32}",mode.get("mode","")),"dual consumer mode is not active")
     pin=mode.get("pin")
-    require(isinstance(pin,dict) and set(pin)=={"version","release","sha256"} and pin["version"]=="1.5.0"
+    require(isinstance(pin,dict) and set(pin)=={"version","release","sha256"} and pin["version"]==DUAL_ENGINE_VERSION
             and isinstance(pin["release"],str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}",pin["release"])
             and isinstance(pin["sha256"],str) and re.fullmatch(r"[0-9a-f]{64}",pin["sha256"]),
             "dual consumer engine pin invalid")
@@ -3212,7 +3218,7 @@ def require_dual_consumer(row, args):
     lane,lease=row["lane"],row["lane_lease"]
     record_path=root/"dual-four-v1"/(lane+".json")
     record=strict_consumer_json(record_path)
-    require(isinstance(record,dict) and record.get("schema")==1 and type(record["schema"]) is int
+    require(isinstance(record,dict) and record.get("schema")==2 and type(record["schema"]) is int
             and record.get("mode")==mode["mode"] and record.get("lane")==lane and record.get("lease")==lease
             and record.get("status")=="active" and record.get("checkout")==row["checkout"]
             and record.get("scope")==row["scope"] and type(record.get("requested")) is int
@@ -3241,10 +3247,13 @@ def require_dual_consumer(row, args):
             and 0<len(argv)<=100 and all(isinstance(arg,str) and 0<len(arg)<=4096 and "\x00" not in arg
                                           for arg in argv) for argv in focus),"invalid exact consumer focused commands")
     required_focus=[index for index,argv in enumerate(focus) if argv[:len(prefix)]==prefix]
+    paging=validate_dual_paging(record.get("swap_witness"),aligned=True)
+    require_dual_prelaunch_budget(paging)
     require(strict_consumer_json(record_path)==record and strict_consumer_json(root/"full-lease.json")==mode
             and process_identity(owner[1])==owner and process_identity(os.getpid())==row["owner"],
             "dual consumer authority changed during validation")
-    return {"mode":mode["mode"],"engine_pin":pin,"requested_focus_indices":required_focus}
+    return {"mode":mode["mode"],"engine_pin":pin,"requested_focus_indices":required_focus,
+            "consumer_swap_witness":paging}
 
 
 def reject_ordinary_during_dual_mode():
@@ -3384,14 +3393,14 @@ def dual_host_frame(state, row, peers=(), *, stable=True):
     paths = [Path(item["scope"]["relative"]) for item in first]
     require(len(set(paths)) == len(paths) and len({path.parent for path in paths}) == 1,
             "dual scopes must be distinct siblings")
+    paging_before_at = time.monotonic()
     before = sample(state)
     parent1 = dual_parent_capacity(first[0]["scope"])
     after = sample(state)
     parent2 = dual_parent_capacity(first[0]["scope"])
     second = [dual_owner_scope(item) for item in rows]
     require(all(a["scope"] == b["scope"] for a, b in zip(first, second))
-            and (before["swap_out"] == after["swap_out"] if stable
-                 else before["swap_out"] <= after["swap_out"])
+            and before["swap_out"] <= after["swap_out"]
             and before["cpus"] == after["cpus"]
             and parent1[1:] == parent2[1:],
             "dual host capacity changed while measuring")
@@ -3409,9 +3418,14 @@ def dual_host_frame(state, row, peers=(), *, stable=True):
     # Credit only resident anon, with both endpoints checked and within
     # each actual cgroup memory.current and hard cap.
     credit = sum(min(a["anon"], b["anon"]) for a, b in zip(first, second))
+    paging_after_at = time.monotonic()
     result = {**after, "available": available, "cpus": cpus, "affinity": affinity,
               "cpu_limits": parent2[2], "anon_credit": credit,
-              "scope_observation": second[0], "peer_scopes": [item["scope"] for item in second[1:]]}
+              "scope_observation": second[0], "peer_scopes": [item["scope"] for item in second[1:]],
+              "paging_before_at": paging_before_at, "observed_at": paging_after_at,
+              "swap_before": before["swap_out"],
+              "paging_pressure": [[pressure_full(value, "memory"), pressure_full(value, "io")]
+                                  for value in (before, after)]}
     if stable:
         for kind in ("memory", "io"):
             require(pressure_full(before, kind) <= 1 if kind == "memory" else pressure_full(before, kind) <= 5,
@@ -3440,37 +3454,131 @@ def dual_capacity(metrics, rows, selected_workers):
             and pressure_full(metrics, "memory") <= 1 and pressure_full(metrics, "io") <= 5)
 
 
+def validate_dual_paging(witness, *, aligned=False):
+    keys={"schema","origin","last","last_at","interval_at","interval_swap","streak",
+          "minimum_available","all_high","last_high","page_size_bytes"}
+    require(isinstance(witness,dict) and set(witness)==keys and type(witness["schema"]) is int
+            and witness["schema"]==1
+            and all(type(witness[k]) is int for k in ("origin","last","interval_swap","streak","minimum_available","page_size_bytes"))
+            and 0 <= witness["origin"] <= witness["interval_swap"] <= witness["last"]
+            and witness["last"]-witness["origin"] < EIGHT_MAX_SWAP
+            and 0 <= witness["streak"] < 3 and witness["minimum_available"] >= 0
+            and witness["page_size_bytes"]==os.sysconf("SC_PAGE_SIZE") and witness["page_size_bytes"]>0
+            and type(witness["all_high"]) is bool and type(witness["last_high"]) is bool
+            and (not witness["all_high"] or witness["last_high"]
+                 and witness["minimum_available"]>=DUAL_PAGING_HIGH)
+            and (witness["streak"]==0 or witness["interval_swap"]>witness["origin"])
+            and all(type(witness[k]) in (int,float) for k in ("last_at","interval_at"))
+            and 0 <= witness["interval_at"] <= witness["last_at"] < float("inf")
+            and witness["last_at"]-witness["interval_at"] < DUAL_PAGING_INTERVAL_MIN,
+            "invalid bound dual paging witness")
+    if aligned:
+        require(all(witness[k]%witness["page_size_bytes"]==0 for k in ("origin","last","interval_swap")),
+                "dual consumer paging counter is not an actual page byte multiple")
+    return witness
+
+
+def require_dual_prelaunch_budget(witness):
+    cumulative = witness["last"]-witness["origin"]
+    if cumulative:
+        budget = min(DUAL_PAGING_PRELAUNCH_MAX,witness["minimum_available"]//DUAL_PAGING_DIVISOR)
+        require(witness["all_high"] and witness["minimum_available"]>=DUAL_PAGING_HIGH,
+                "dual admission paging outside healthy high headroom")
+        require(cumulative <= budget, "dual admission relative cumulative swap-out limit exceeded")
+
+
+def dual_paging_step(prior, frame, *, prelaunch):
+    """Bound dual-only paging using observed monotonic brackets, not a guessed cause.
+
+    Prelaunch retains one minimum uncredited effective headroom, one relative
+    budget and one counter origin. Controlled setup may spend only the existing
+    runtime hard budget; a later quiet low-headroom frame cannot invalidate a
+    previously qualified burst, but cannot authorize additional paging.
+    """
+    before, after = frame["swap_before"], frame["swap_out"]
+    start, end = frame["paging_before_at"], frame["observed_at"]
+    available = frame["available"]
+    pressure = frame["paging_pressure"]
+    require(type(before) is int and type(after) is int and 0 <= before <= after
+            and type(available) is int and available >= 0
+            and type(start) in (int, float) and type(end) in (int, float)
+            and 0 <= start <= end < float("inf") and end-start <= DUAL_PAGING_INTERVAL_MAX
+            and isinstance(pressure, list) and len(pressure)==2
+            and all(isinstance(pair,list) and len(pair)==2
+                    and all(type(value) in (int,float) and 0 <= value < float("inf") for value in pair)
+                    for pair in pressure), "invalid dual paging bracket")
+    high = available >= DUAL_PAGING_HIGH and all(mem <= 1 and io <= 5 for mem,io in pressure)
+    if prior is None:
+        require(prelaunch, "dual paging requires original preflight origin")
+        prior = {"schema": 1, "origin": before, "last": before, "last_at": start,
+                 "interval_at": start, "interval_swap": before, "streak": 0,
+                 "minimum_available": available, "all_high": high, "last_high": high,
+                 "page_size_bytes": os.sysconf("SC_PAGE_SIZE")}
+    validate_dual_paging(prior)
+    witness = dict(prior)
+    witness["minimum_available"] = min(prior["minimum_available"], available)
+    witness["all_high"] = prior["all_high"] and high
+    previous_high = prior["last_high"]
+    for timestamp,counter in ((start,before),(end,after)):
+        require(timestamp >= witness["last_at"] and counter >= witness["last"],
+                "dual paging counter or clock moved backwards")
+        if counter > witness["last"]:
+            require(timestamp-witness["last_at"] <= DUAL_PAGING_INTERVAL_MAX,
+                    "dual paging increased across unknown observation gap")
+            if not prelaunch:
+                require(previous_high and high, "dual setup paging outside healthy high headroom")
+        elapsed = timestamp-witness["interval_at"]
+        positive = counter>witness["interval_swap"]
+        if elapsed >= DUAL_PAGING_INTERVAL_MIN:
+            require(not positive or elapsed <= DUAL_PAGING_INTERVAL_MAX,
+                    "dual paging interval was not completely observed")
+            witness["streak"] = witness["streak"]+1 if positive else 0
+            require(witness["streak"]<3, "dual admission observed sustained host paging")
+            witness["interval_at"],witness["interval_swap"] = timestamp,counter
+        else:
+            require(not positive or witness["streak"]<2, "dual admission observed sustained host paging")
+        witness["last"],witness["last_at"] = counter,timestamp
+        previous_high = high
+    witness["last_high"] = high
+    cumulative = after-witness["origin"]
+    require(0 <= cumulative < EIGHT_MAX_SWAP, "dual whole-operation cumulative swap-out limit exceeded")
+    if prelaunch:
+        require_dual_prelaunch_budget(witness)
+    return witness
+
+
 def dual_preflight(state, run, row):
     samples = []
+    paging = validate_dual_paging(row.get("consumer_swap_witness"),aligned=True)
+    require_dual_prelaunch_budget(paging)
     start = time.monotonic()
     try:
         for offset in range(0, 121, 5):
             check_cancelled()
             time.sleep(max(0, start + offset - time.monotonic()))
             current = dual_host_frame(state, row)
-            current["observed_at"] = time.monotonic()
             samples.append(current)
             if len(samples)>1:
                 span=current["observed_at"]-samples[-2]["observed_at"]
                 require(4.5<=span<=6.0,"dual pressure observation cadence was interrupted")
             require(dual_capacity(current, [row], 2), "dual lane preflight capacity or pressure is insufficient")
-            require(current["swap_out"] == samples[0]["swap_out"], "dual lane preflight observed host swap-out")
+            paging = dual_paging_step(paging,current,prelaunch=True)
             require(current["affinity"] == samples[0]["affinity"] and current["cpu_limits"] == samples[0]["cpu_limits"]
                     and current["cpus"] == samples[0]["cpus"], "dual lane CPU capacity changed")
         require(len(samples)==25 and 119.9<=samples[-1]["observed_at"]-samples[0]["observed_at"]<=125,
                 "dual lane pressure observation did not span a complete bounded 120 seconds")
-        return samples[-1]
+        return {**samples[-1], "paging": paging}
     finally:
         save(run / "exact-profile-preflight.json", {"profile": row["profile"],
-             "requested": row["requested_workers"], "samples": samples})
+             "requested": row["requested_workers"], "samples": samples, "paging": paging})
 
 
 def dual_window(reference, current, *, fresh=False):
     if fresh:
         require(0 <= time.monotonic() - reference["observed_at"] <= 5, "dual lane pressure check expired")
     require(current["affinity"] == reference["affinity"] and current["cpu_limits"] == reference["cpu_limits"]
-            and current["cpus"] == reference["cpus"] and current["swap_out"] == reference["swap_out"],
-            "dual lane pressure/CPU/swap check changed")
+            and current["cpus"] == reference["cpus"],
+            "dual lane pressure/CPU check changed")
 
 
 def dual_peer_rows(row, active):
@@ -3500,6 +3608,10 @@ def dual_admission_choice(state, row, active, pressure):
         return [], None
     metrics = dual_host_frame(state, row, peers)
     dual_window(pressure, metrics, fresh=True)
+    # Carry each genuine sampled admission poll without extending the fixed
+    # completed window's freshness or resetting counters.
+    pressure["paging"] = dual_paging_step(pressure["paging"],metrics,prelaunch=True)
+    metrics["paging"] = pressure["paging"]
     reserved = {a["port"] for item in active for a in item["allocations"]}
     pool = profile_ports(row)
     available = available_ports(reserved, pool)
@@ -3511,7 +3623,7 @@ def dual_admission_choice(state, row, active, pressure):
     return [], None
 
 
-def dual_recheck(state, evidence, row, phase):
+def dual_recheck(state, evidence, row, phase, observe):
     require(phase in ("before-execution", "post-describe", "before-databases")
             or re.fullmatch(r"before-focus-[0-9]{1,3}",phase),"invalid dual capacity stage")
     result = {"profile": row["profile"], "generation": row["generation"], "phase": phase, "accepted": False}
@@ -3531,6 +3643,7 @@ def dual_recheck(state, evidence, row, phase):
             dual_window(row["admission"], current)
             require(dual_capacity(current, [row, *peers], len(row["allocations"])),
                     "dual lane aggregate capacity is insufficient")
+            result["paging"] = observe.paging(current)
             require(all(a["id"] is None and a["creation"] == "not-submitted" for a in row["allocations"]),
                     "dual setup recheck requires unused owned reservations")
             result["accepted"] = True
@@ -3621,10 +3734,16 @@ def validate_exact_allocations(row):
         validate_dual_binding(row)
         pin=row.get("engine_pin")
         require(isinstance(row.get("consumer_mode"),str) and re.fullmatch(r"[0-9a-f]{32}",row["consumer_mode"])
-                and isinstance(pin,dict) and set(pin)=={"version","release","sha256"} and pin["version"]=="1.5.0"
+                and isinstance(pin,dict) and set(pin)=={"version","release","sha256"}
+                and (pin["version"]==DUAL_ENGINE_VERSION or
+                     (pin["version"]=="1.5.0" and row.get("state") in ("failed","cancelled","completed","incomplete")
+                      and row.get("cleanup")=="clean"))
                 and isinstance(pin["release"],str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}",pin["release"])
                 and isinstance(pin["sha256"],str) and re.fullmatch(r"[0-9a-f]{64}",pin["sha256"]),
                 "dual canonical record lacks exact consumer mode and release pin")
+        if pin["version"]==DUAL_ENGINE_VERSION:
+            consumer_paging=validate_dual_paging(row.get("consumer_swap_witness"),aligned=True)
+            require_dual_prelaunch_budget(consumer_paging)
         counts = (0, 2, 4) if row["requested_workers"] == 4 else (0, 2)
     else:
         counts = (0, len(ports))
@@ -3925,6 +4044,8 @@ def create_database(row, allocation, settings, run, env, observe):
             else:
                 require("focus_indices" in row and all(a["focus_clean"] for a in focus),
                         "canonical allocation cannot precede fresh focus cleanup")
+    if is_dual(row):
+        observe(force=True)
     marker = settings["marker"] + ":" + allocation["identity"]
     role, name = settings["role"], settings["database"]
     admin = run / (allocation["name"] + ".admin")
@@ -4777,7 +4898,23 @@ def execution_guard(state, generation, timeout, row=None):
     profile_label = "dual-four" if dual else "exact-eight"
     sampler = (lambda root: dual_host_frame(root, row, stable=False)) if dual else (exact_sample if exact else sample)
     baseline = sampler(state)
+    if dual:
+        consumer_paging=validate_dual_paging(row.get("consumer_swap_witness"),aligned=True)
+        admitted_paging=validate_dual_paging(row["admission"]["paging"])
+        require(admitted_paging["origin"]==consumer_paging["origin"]
+                and admitted_paging["last"]>=consumer_paging["last"]
+                and admitted_paging["last_at"]>=consumer_paging["last_at"],
+                "dual admission paging origin or custody differs")
+        paging = dual_paging_step(admitted_paging,baseline,prelaunch=True)
+    else:
+        paging = None
+    swap_origin = paging["origin"] if dual else baseline["swap_out"]
     samples = []
+    resources = {"baseline": baseline, "samples": samples}
+    if dual:
+        resources["prelaunch_paging"] = paging
+        resources["admission_paging"] = paging
+        resources["paging_origin_bytes"] = swap_origin
     next_sample = 0
     deadline = time.monotonic() + timeout
     low_streak = swap_streak = pressure_streak = 0
@@ -4798,6 +4935,14 @@ def execution_guard(state, generation, timeout, row=None):
     # An interval begins at its previous endpoint, including the baseline.
     # Forced checkpoints are real observations, even between periodic ticks.
     swap_streak_unsafe = unsafe_swap_headroom(baseline, *runtime_pressure(baseline)) if strong else False
+
+    def observe_paging(measured):
+        nonlocal paging
+        require(dual and row["state"] in ("admitted","preparing"),
+                "dual setup paging witness requires an active setup phase")
+        paging = dual_paging_step(paging,measured,prelaunch=False)
+        resources["admission_paging"] = paging
+        return paging
 
     def observe(force=False):
         nonlocal next_sample, low_streak, swap_streak, pressure_streak, last_swap
@@ -4845,14 +4990,16 @@ def execution_guard(state, generation, timeout, row=None):
             memory_pressure, io_pressure = runtime_pressure(measured)
             pressured = memory_pressure > 1 or io_pressure > 5
             unsafe = unsafe_swap_headroom(measured, memory_pressure, io_pressure)
-            swap_delta = measured["swap_out"] - baseline["swap_out"]
+            swap_delta = measured["swap_out"] - swap_origin
             if not 0 <= swap_delta < EIGHT_MAX_SWAP:
                 raise ExecutionLimit(f"{profile_label} cumulative swap-out limit exceeded (delta_bytes={swap_delta})")
             # The host's cumulative page-out counter must not fall. A
             # backwards observation cannot reset a positive interval streak.
-            if measured["swap_out"] < last_observed_swap:
+            if measured["swap_out"] < last_observed_swap or (dual and measured["swap_before"] < last_observed_swap):
                 raise ExecutionLimit(f"{profile_label} swap-out counter decreased during execution")
             last_observed_swap = measured["swap_out"]
+            if dual and row["state"] in ("admitted","preparing"):
+                observe_paging(measured)
             swap_streak_unsafe = swap_streak_unsafe or unsafe
             if interval_sample:
                 low_streak = low_streak + 1 if measured["available"] < EIGHT_EARLY_RESERVE else 0
@@ -4884,9 +5031,10 @@ def execution_guard(state, generation, timeout, row=None):
         if measured["available"] < 2 * GIB or measured["swap_out"] - baseline["swap_out"] >= GIB:
             raise ExecutionLimit("workstation memory or swap threshold exceeded")
 
-    resources = {"baseline": baseline, "samples": samples}
     if strong:
         resources["profile"] = row["profile"]
+    if dual:
+        observe.paging = observe_paging
     return observe, resources
 
 
@@ -4933,7 +5081,7 @@ def execute_dual_focuses(state,evidence,row,run,workspace,inputs,paths,env,setti
     for allocation in row["focus_allocations"]:
         index=allocation["focus_index"]
         stage=f"before-focus-{index}"
-        dual_recheck(state,evidence,row,stage)
+        dual_recheck(state,evidence,row,stage,observe)
         require(phase("capacity",{"stage":stage},evidence_name="capacity-"+stage).get("status")=="accepted",
                 "consumer whole-operation focus capacity not accepted")
         focus_work=workspace/f"focus-{index}"
@@ -4983,7 +5131,10 @@ def execute(state, run, row, source, args, observe):
                 "extended execution requires its exact admitted allocations")
     evidence = private(run / "evidence")
     if exact or dual:
-        (dual_recheck if dual else exact_eight_recheck)(state, evidence, row, "before-execution")
+        if dual:
+            dual_recheck(state,evidence,row,"before-execution",observe)
+        else:
+            exact_eight_recheck(state,evidence,row,"before-execution")
         observe(force=True)
     workspace = private(run / "work")
     control = workspace / "control"
@@ -5019,7 +5170,10 @@ def execute(state, run, row, source, args, observe):
         bind_focus_inventory(row,settings.pop("focus_indices",None))
         save(run/"state.json",row)
     if exact or dual:
-        (dual_recheck if dual else exact_eight_recheck)(state, evidence, row, "post-describe")
+        if dual:
+            dual_recheck(state,evidence,row,"post-describe",observe)
+        else:
+            exact_eight_recheck(state,evidence,row,"post-describe")
         observe(force=True)
     paths = settings["cache_paths"]
     for path in paths:
@@ -5035,7 +5189,10 @@ def execute(state, run, row, source, args, observe):
     if dual:
         execute_dual_focuses(state,evidence,row,run,workspace,inputs,paths,env,settings,phase,observe)
     if exact or dual:
-        (dual_recheck if dual else exact_eight_recheck)(state, evidence, row, "before-databases")
+        if dual:
+            dual_recheck(state,evidence,row,"before-databases",observe)
+        else:
+            exact_eight_recheck(state,evidence,row,"before-databases")
         observe(force=True)
     if dual:
         require(phase("capacity",{"stage":"before-canonical-db"},evidence_name="capacity-before-canonical-db").get("status")=="accepted",
@@ -5207,6 +5364,7 @@ def run_verification(args, state):
         row["consumer_mode"]=authority["mode"]
         row["engine_pin"]=authority["engine_pin"]
         row["requested_focus_indices"]=authority["requested_focus_indices"]
+        row["consumer_swap_witness"]=authority["consumer_swap_witness"]
         # Compatibility barrier precedes every extended dual record, even a
         # planned record. Older in-flight runs are never interrupted.
         with lock(state / "admission.lock"):

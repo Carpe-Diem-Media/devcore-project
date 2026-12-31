@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.5.1, private source candidate (WELL-586)
+
+- Permit tightly bounded, isolated global paging during dual-four
+  admission only with complete measured high-headroom and pressure evidence.
+  Carry the authenticated consumer paging origin through the complete
+  preflight, fresh admission, setup and existing strict runtime cumulative
+  limit; no automatic retry, counter reset, own-scope swap or resource-cap
+  change. Require the new exact compatible project consumer pin and
+  scope witness before any runtime qualification. Old ordinary/exact-eight
+  behavior remains unchanged. Source-only, not a release or activation.
+
 ## 1.5.0, private source candidate
 
 - Add explicit Dot/shared dual-four profile with one canonical aggregate

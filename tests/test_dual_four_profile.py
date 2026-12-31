@@ -20,8 +20,10 @@ def row_for(api, lane="dot", requested=4, count=0, *, generation=None, queued=1)
                 checkout="/synthetic/" + lane, queued=queued, profile=profile, lane=lane,
                 lane_lease=lease, requested_workers=requested, seed=17, deep=False, schedulers=2,
                 source={"head": "c"*40, "tree": "f"*40},consumer_mode="7"*32,
-                engine_pin={"version":"1.5.0","release":"8"*40,"sha256":"9"*64},
-                requested_focus_indices=[],state="running" if count else "waiting", cleanup="pending",
+                engine_pin={"version":"1.5.1","release":"8"*40,"sha256":"9"*64},
+                requested_focus_indices=[],
+                consumer_swap_witness=api["dual_paging_step"](None,frame(api,at=0),prelaunch=True),
+                state="running" if count else "waiting", cleanup="pending",
                 scope=dict(relative=f"/user.slice/user-{os.getuid()}.slice/dual/{api['dual_scope_name'](lane,lease)}",
                            device=1, inode=2 if lane == "dot" else 3, memory_max=maximum,
                            memory_high=maximum-api["MIB"]*512, cpu_milli=api["DUAL_APP_CPUS"][requested]*1000,
@@ -32,11 +34,19 @@ def row_for(api, lane="dot", requested=4, count=0, *, generation=None, queued=1)
                 admission=frame(api))
 
 
-def frame(api, available=25, cpus=24, credit=0):
-    return dict(available=available*api["GIB"], anon_credit=credit*api["GIB"], cpus=cpus,
+def frame(api, available=25, cpus=24, credit=0, *, at=10.0, before_at=None,
+          swap=0, before_swap=None, pressure=None):
+    return dict(available=int(available*api["GIB"]), anon_credit=credit*api["GIB"], cpus=cpus,
                 affinity=list(range(cpus)), cpu_limits=[], load=2.0, disk_free=20*api["GIB"],
-                swap_out=0, observed_at=10.0,
+                swap_out=swap, swap_before=swap if before_swap is None else before_swap,
+                observed_at=at, paging_before_at=at if before_at is None else before_at,
+                paging_pressure=pressure or [[0,0],[0,0]],
                 io={name:["some avg10=0.00","full avg10=0.00"] for name in ("memory","io")})
+
+
+def pressure_reference(api):
+    f=frame(api)
+    return {**f, "paging":api["dual_paging_step"](None,f,prelaunch=True)}
 
 
 class DualProfileTests(TestCase):
@@ -173,7 +183,7 @@ class DualProfileTests(TestCase):
                   patch.object(api["time"],"monotonic",return_value=10.0)):
                 for row in (dot,shared):
                     run=state/f"run-{row['generation']}"
-                    api["admit_dual"](state,run,row,4,15,frame(api))
+                    api["admit_dual"](state,run,row,4,15,pressure_reference(api))
                     self.assertEqual(len(api["read_run"](run)["allocations"]),4)
                 api["require_profile_marker"](state/api["PROFILE_MARKER"])
             self.assertFalse({a["port"] for a in dot["allocations"]}&{a["port"] for a in shared["allocations"]})
@@ -184,11 +194,11 @@ class DualProfileTests(TestCase):
                               "dual_host_frame":lambda *_:frame(api,22,24),
                               "available_ports":lambda reserved,pool:list(pool)}),
               patch.object(api["time"],"monotonic",return_value=10.0)):
-            ports,_=api["dual_admission_choice"](Path("/synthetic"),row,[row,peer],frame(api))
+            ports,_=api["dual_admission_choice"](Path("/synthetic"),row,[row,peer],pressure_reference(api))
             self.assertEqual(ports,[55800,55801])
             with self.assertRaisesRegex(ValueError,"expired"):
                 api["dual_admission_choice"](Path("/synthetic"),row,[row,peer],
-                                             dict(frame(api),observed_at=4.0))
+                                             dict(pressure_reference(api),observed_at=4.0))
 
     def test_adapter_all_phases_reject_stale_or_type_coercion(self):
         api=engine(); row=row_for(api,"dot",4,2)
@@ -320,11 +330,12 @@ class DualProfileTests(TestCase):
             path=home/".local/bin/devcore-project";path.parent.mkdir(parents=True)
             path.write_bytes(b"synthetic exact executable")
             path.chmod(0o755)
-            pin={"version":"1.5.0","release":"a"*40,"sha256":hashlib.sha256(path.read_bytes()).hexdigest()}
+            pin={"version":"1.5.1","release":"a"*40,"sha256":hashlib.sha256(path.read_bytes()).hexdigest()}
             mode={"schema":2,"kind":"newyou-dual-four-v1","phase":"active","mode":"a"*32,"pin":pin,
                   "common_identity":[common.stat().st_dev,common.stat().st_ino]}
             owner=["boot",999999,"42"];row["owner"]=["boot",os.getpid(),"27"]
-            record=dict(schema=1,mode=mode["mode"],lane=row["lane"],lease=row["lane_lease"],status="active",
+            record=dict(schema=2,mode=mode["mode"],lane=row["lane"],lease=row["lane_lease"],status="active",
+                        swap_witness=row["consumer_swap_witness"],
                         checkout=row["checkout"],scope=row["scope"],requested=row["requested_workers"],
                         seed=row["seed"],deep=row["deep"],owner=owner,fds=[3,4],
                         binding={**row["source"],"base":"e"*40,"merge_base":"e"*40},
@@ -338,9 +349,12 @@ class DualProfileTests(TestCase):
                   patch.dict(api,{"consumer_mode_root":lambda:root,
                                   "process_identity":lambda pid:owner if pid==owner[1] else row["owner"],
                                   "parent_identity_matches":lambda *_:True,"consumer_held_lock":locks})):
-                self.assertEqual(api["require_dual_consumer"](row,args),{"mode":mode["mode"],"engine_pin":pin,"requested_focus_indices":[]})
+                self.assertEqual(api["require_dual_consumer"](row,args),{"mode":mode["mode"],"engine_pin":pin,"requested_focus_indices":[],
+                    "consumer_swap_witness":row["consumer_swap_witness"]})
                 self.assertEqual(locks.call_count,4)
-                for bad in (dict(record,lease="b"*32),dict(record,mode="b"*32),
+                for bad in (dict(record,lease="b"*32),dict(record,mode="b"*32),dict(record,schema=1),
+                            dict(record,swap_witness=None),dict(record,swap_witness=dict(record["swap_witness"],origin=1)),
+                            dict(record,swap_witness=dict(record["swap_witness"],page_size_bytes=1)),
                             dict(record,binding=dict(record["binding"],tree="e"*40)),
                             dict(record,operation=dict(record["operation"],launch=["boot",777,"42"]))):
                     api["save"](sub/"dot.json",bad)
@@ -357,7 +371,7 @@ class DualProfileTests(TestCase):
             now=[0.0];counter=[0]
             def sample(*_):
                 counter[0]+=1
-                return frame(api,25)
+                return frame(api,25,at=now[0])
             with (patch.dict(api,{"dual_host_frame":sample}),
                   patch.object(api["time"],"monotonic",side_effect=lambda:now[0]),
                   patch.object(api["time"],"sleep",side_effect=lambda seconds:now.__setitem__(0,now[0]+seconds))):
@@ -367,7 +381,7 @@ class DualProfileTests(TestCase):
             def delayed(*_):
                 counter[0]+=1
                 if counter[0]==3:now[0]+=8
-                return frame(api,25)
+                return frame(api,25,at=now[0])
             with (patch.dict(api,{"dual_host_frame":delayed}),
                   patch.object(api["time"],"monotonic",side_effect=lambda:now[0]),
                   patch.object(api["time"],"sleep",side_effect=lambda seconds:now.__setitem__(0,now[0]+seconds)),
