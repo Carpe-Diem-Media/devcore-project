@@ -3,7 +3,7 @@ set -euo pipefail
 set +x
 umask 077
 
-VERSION="1.5.1"
+VERSION="1.5.2"
 PROGRAM="devcore-project"
 
 CENTRAL_DIR="${DEVCORE_CONFIG_DIR:-$HOME/.config/dev-core}"
@@ -2719,7 +2719,7 @@ DUAL_PG_CPU_MILLI = 400
 DUAL_HOST_MEMORY = 8 * GIB
 DUAL_HOST_CPU_MILLI = 4000
 DUAL_MIN_DISK = 15 * GIB
-DUAL_ENGINE_VERSION = "1.5.1"
+DUAL_ENGINE_VERSION = "1.5.2"
 DUAL_PAGING_HIGH = 15 * GIB
 DUAL_PAGING_PRELAUNCH_MAX = 48 * MIB
 DUAL_PAGING_DIVISOR = 500
@@ -3567,6 +3567,25 @@ def dual_paging_step(prior, frame, *, prelaunch):
     return witness
 
 
+def dual_preflight_first_sample(prior, frame):
+    """Align one new preflight window to its real, quiet first endpoint.
+
+    The consumer can have a partial interval before the engine starts. A
+    strictly observed unchanged bracket may align that still-quiet interval
+    with the complete engine window. This neither forgets any paging nor
+    resets a previously positive streak; unknown or positive gaps use the
+    unchanged strict paging step. Only the first engine sample calls this.
+    """
+    validate_dual_paging(prior, aligned=True)
+    witness = dual_paging_step(prior, frame, prelaunch=True)
+    if (frame["swap_before"] == frame["swap_out"] == prior["last"] == prior["interval_swap"]
+            and witness["interval_at"] == prior["interval_at"]
+            and witness["interval_at_end"] == prior["interval_at_end"]
+            and witness["streak"] == prior["streak"]):
+        witness["interval_at"], witness["interval_at_end"] = witness["last_at"], witness["last_at_end"]
+    return validate_dual_paging(witness, aligned=True)
+
+
 def dual_preflight(state, run, row):
     samples = []
     paging = validate_dual_paging(row.get("consumer_swap_witness"),aligned=True)
@@ -3584,7 +3603,8 @@ def dual_preflight(state, run, row):
                         and current["observed_at"]-previous["paging_after_at"] <= 6.0,
                         "dual pressure observation cadence was interrupted")
             require(dual_capacity(current, [row], 2), "dual lane preflight capacity or pressure is insufficient")
-            paging = dual_paging_step(paging,current,prelaunch=True)
+            paging = (dual_preflight_first_sample(paging, current) if len(samples) == 1
+                      else dual_paging_step(paging,current,prelaunch=True))
             require(current["affinity"] == samples[0]["affinity"] and current["cpu_limits"] == samples[0]["cpu_limits"]
                     and current["cpus"] == samples[0]["cpus"], "dual lane CPU capacity changed")
         require(len(samples)==25 and 119.9 <= samples[-1]["paging_after_at"]-samples[0]["observed_at"]
@@ -3766,12 +3786,14 @@ def validate_exact_allocations(row):
         require(isinstance(row.get("consumer_mode"),str) and re.fullmatch(r"[0-9a-f]{32}",row["consumer_mode"])
                 and isinstance(pin,dict) and set(pin)=={"version","release","sha256"}
                 and (pin["version"]==DUAL_ENGINE_VERSION or
-                     (pin["version"]=="1.5.0" and row.get("state") in ("failed","cancelled","completed","incomplete")
+                     (pin["version"] in ("1.5.0", "1.5.1") and row.get("state") in ("failed","cancelled","completed","incomplete")
                       and row.get("cleanup")=="clean"))
                 and isinstance(pin["release"],str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}",pin["release"])
                 and isinstance(pin["sha256"],str) and re.fullmatch(r"[0-9a-f]{64}",pin["sha256"]),
                 "dual canonical record lacks exact consumer mode and release pin")
-        if pin["version"]==DUAL_ENGINE_VERSION:
+        if pin["version"] in ("1.5.1", DUAL_ENGINE_VERSION):
+            # Historical v1.5.1 already required the original paging witness.
+            # Never admit a malformed old record merely because it is terminal.
             consumer_paging=validate_dual_paging(row.get("consumer_swap_witness"),aligned=True)
             require_dual_prelaunch_budget(consumer_paging)
         counts = (0, 2, 4) if row["requested_workers"] == 4 else (0, 2)

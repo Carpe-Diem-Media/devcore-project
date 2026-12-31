@@ -1,6 +1,6 @@
 # WELL-579: coordinated dual-four verification (private source candidate)
 
-This proposed DevCore 1.5.1 successor engine is not an installation, activation, or
+This proposed DevCore 1.5.2 successor engine is not an installation, activation, or
 qualification of simultaneous NewYou verification. It requires the separately
 reviewed NewYou consumer's generation-bound two-lane lease, atomic migration
 barrier, and bounded whole-operation application scope. Existing T3 runs and
@@ -105,7 +105,16 @@ The two incomplete historical v1.5.0 observations (3.84 MiB at 10 seconds,
 26.94 MiB at 15 seconds with more than 22 GiB available) were actual deferrals,
 never completed observation windows or runtime passes. Synthetic full-window
 extensions exercise the successor predicate, not the missing historical data.
-The compatible reviewed 1.5.1 consumer, release/installation, actual
+The v1.5.2 source candidate also aligns just the first actual engine
+preflight bracket to its last measured endpoint when the pending consumer
+interval and that entire bracket are counter-unchanged and the normal
+strict step has not already advanced the anchor. Cumulative origin, minimum
+headroom, all-high provenance and the prior positive streak are not reset.
+Pending/new positives and true unobserved positive gaps retain the original
+constraints, and the full 25 samples must still span the required cadence.
+The compatible reviewed v1.5.2 consumer must bind the exact future release
+and replay this first-sample rule only for that version; historical v1.5.1
+receipts retain their original algorithm. Release/installation, actual
 independent overlap and cleanup are still separate gates. These are
 conservative operational limits, not proof of daily performance or a
 hostile same-UID security boundary.
@@ -164,6 +173,14 @@ port custody; until that exists, uncertainty prevents further dual admission.
 The scoped cleanup additionally proves each assigned name, ID, allocation label, generation label and bound port absent, including not-submitted rows, before terminal-clean. Archive/rollback also holds the original consumer common inode exclusively and requires every outer lane drained, with every live and archived extended record to be
 terminal, dead owner, exact scope unpopulated or absent, and physical resources
 actually absent under the original locks. It is not a manual marker deletion.
+The v1.5.2 registry reader permits v1.5.0/v1.5.1 dual records only if
+terminal and marked clean; v1.5.1 must still carry its original valid paging
+witness. These historical records remain subject to fresh physical checks,
+not a new success receipt or reinterpretation. Before downgrading, the newer
+exact compatible engine must archive all clean extended live records under
+the existing exclusion and byte-preserving manifests, and the consumer must
+complete the separately reviewed clean mode rollback. Never expose a newer
+active or unresolved record to an older engine or relabel archived bytes.
 
 Before actual activation: independent source review, isolated release/pin and
 legacy-reader rollback tests, new consumer lease and capacity migration,

@@ -53,6 +53,102 @@ class DualPagingTests(TestCase):
                 self.assertEqual(result["paging"]["last"]-result["paging"]["origin"],prefix[-1])
                 self.assertLessEqual(prefix[-1],min(48*self.mib,result["paging"]["minimum_available"]//500))
 
+    def preflight_anchor_prefix(self):
+        """Normalized timing/counter shape of a measured two-frame prefix.
+
+        All subsequent frames in the test are synthetic, not historical proof.
+        """
+        api=self.api
+        page=api["os"].sysconf("SC_PAGE_SIZE")
+        prior=dict(schema=1,origin=0,last=0,last_at=3.455960798,last_at_end=3.456008680,
+                   interval_at=0.0,interval_at_end=0.000067441,interval_swap=0,streak=0,
+                   minimum_available=24883159040,all_high=True,last_high=True,page_size_bytes=page)
+        first=frame(api,24898826240/api["GIB"],at=3.617176886,before_at=3.616166170,
+                    before_end_at=3.616241452,after_at=3.617121724,swap=0,
+                    pressure=[[0,.04],[0,.04]])
+        second=frame(api,24991113216/api["GIB"],at=8.616926097,before_at=8.616087516,
+                     before_end_at=8.616144817,after_at=8.616875925,swap=page,
+                     pressure=[[0,.02],[0,.02]])
+        first["io"]["io"][1]="full avg10=0.04"
+        second["io"]["io"][1]="full avg10=0.02"
+        return prior,first,second
+
+    def run_preflight_frames(self,prior,frames):
+        api=self.api; row=row_for(api,"shared",2);row["consumer_swap_witness"]=prior
+        now=[frames[0]["paging_before_at"]]
+        with TemporaryDirectory() as tmp:
+            path=Path(tmp)
+            with (patch.dict(api,{"dual_host_frame":Mock(side_effect=frames)}),
+                  patch.object(api["time"],"monotonic",side_effect=lambda:now[0]),
+                  patch.object(api["time"],"sleep",side_effect=lambda seconds:now.__setitem__(0,now[0]+seconds))):
+                result=api["dual_preflight"](path,path,row)
+            self.assertEqual(api["read"](path/"exact-profile-preflight.json")["paging"],result["paging"])
+            return result
+
+    def test_preflight_quiet_first_bracket_aligns_measured_phase_without_reset(self):
+        api=self.api;prior,first,second=self.preflight_anchor_prefix();page=prior["page_size_bytes"]
+        # The old threaded interval anchor is longer than six seconds despite
+        # a fully observed, unchanged intervening endpoint and a bounded read gap.
+        ordinary=api["dual_paging_step"](prior,first,prelaunch=True)
+        self.assertLess(second["paging_before_end_at"]-ordinary["last_at"],6)
+        self.assertGreater(second["paging_before_end_at"]-ordinary["interval_at"],6)
+        with self.assertRaisesRegex(ValueError,"interval was not completely observed"):
+            api["dual_paging_step"](ordinary,second,prelaunch=True)
+        # These 23 additional quiet observations are a synthetic completion.
+        frames=[first,second]+[frame(api,23,at=first["observed_at"]+5*i,swap=page)
+                              for i in range(2,25)]
+        result=self.run_preflight_frames(prior,frames)
+        self.assertEqual(result["paging"]["origin"],0)
+        self.assertEqual(result["paging"]["last"],page)
+        self.assertEqual(result["paging"]["streak"],0)
+        self.assertEqual(result["paging"]["minimum_available"],23*api["GIB"])
+        self.assertTrue(result["paging"]["all_high"])
+
+    def test_first_sample_does_not_hide_pending_or_new_positive_or_clear_streak(self):
+        api=self.api; prior,first,second=self.preflight_anchor_prefix();page=prior["page_size_bytes"]
+        align=api["dual_preflight_first_sample"]
+        for pending,new in ((False,True),(True,False)):
+            with self.subTest(pending=pending,new=new):
+                previous=dict(prior,last=page) if pending else prior
+                positive=dict(first,swap_before=page,swap_out=page)
+                w=align(previous,positive)
+                self.assertEqual(w["interval_at"],prior["interval_at"])
+                self.assertEqual(w["interval_swap"],0)
+                self.assertEqual(w["last"],page)
+                with self.assertRaisesRegex(ValueError,"interval was not completely observed"):
+                    api["dual_paging_step"](w,dict(second,swap_before=2*page,swap_out=2*page),prelaunch=True)
+        previous=dict(prior,last=2*page,interval_swap=2*page,streak=2)
+        w=align(previous,dict(first,swap_before=2*page,swap_out=2*page))
+        self.assertEqual(w["origin"],0)
+        self.assertEqual(w["streak"],2)
+        self.assertEqual(w["interval_at"],w["last_at"])
+        with self.assertRaisesRegex(ValueError,"sustained"):
+            api["dual_paging_step"](w,dict(second,swap_before=3*page,swap_out=3*page),prelaunch=True)
+
+    def test_first_alignment_keeps_true_gap_budget_pressure_and_later_cadence_fail_closed(self):
+        api=self.api; prior,first,second=self.preflight_anchor_prefix();page=prior["page_size_bytes"]
+        align=api["dual_preflight_first_sample"]
+        w=align(prior,first)
+        self.assertEqual(w["interval_at_end"],w["last_at_end"])
+        with self.assertRaisesRegex(ValueError,"unknown observation gap"):
+            self.step(w,w["last_at"]+6.1,page)
+        with self.assertRaisesRegex(ValueError,"backwards"):
+            align(prior,dict(first,paging_before_at=prior["last_at"]-.01))
+        previous=dict(prior,last=47*self.mib,interval_swap=47*self.mib,
+                      minimum_available=25*api["GIB"])
+        # Keep both the historical minimum and the cumulative counter charge.
+        healthy=dict(first,available=25*api["GIB"],swap_before=47*self.mib,swap_out=47*self.mib)
+        w=align(previous,healthy)
+        self.assertEqual(w["origin"],0)
+        self.assertEqual(w["minimum_available"],25*api["GIB"])
+        with self.assertRaisesRegex(ValueError,"relative cumulative"):
+            self.step(w,w["last_at"]+5,49*self.mib,available=25)
+        with self.assertRaisesRegex(ValueError,"healthy high headroom"):
+            align(previous,dict(healthy,paging_pressure=[[1.01,0],[0,0]]))
+        frames=[first,second,frame(api,23,at=second["observed_at"]+6.1,swap=page)]
+        with self.assertRaisesRegex(ValueError,"cadence was interrupted"):
+            self.run_preflight_frames(prior,frames)
+
     def test_first_bracket_and_fresh_near_launch_use_same_origin(self):
         w=self.step(None,0.2,22*self.mib,before_at=0,before_swap=0)
         self.assertEqual(w["origin"],0)
@@ -236,6 +332,74 @@ class DualPagingTests(TestCase):
             api["validate_exact_allocations"](row)
         row.update(state="failed",cleanup="clean")
         api["validate_exact_allocations"](row)
+
+    def test_prior_151_records_require_clean_terminal_and_the_original_paging_witness(self):
+        api=self.api
+        for historical in ("1.5.0","1.5.1"):
+            row=row_for(api,"shared",2,0)
+            row["engine_pin"]["version"]=historical
+            if historical=="1.5.0":row.pop("consumer_swap_witness")
+            for state in ("planned","waiting","admitted","preparing","running","verifying"):
+                with self.subTest(version=historical,state=state),self.assertRaisesRegex(ValueError,"release pin"):
+                    api["validate_exact_allocations"](dict(row,state=state,cleanup="pending"))
+            for state in ("failed","cancelled","incomplete"):
+                with self.subTest(version=historical,state=state):
+                    api["validate_exact_allocations"](dict(row,state=state,cleanup="clean"))
+                    with self.assertRaisesRegex(ValueError,"release pin"):
+                        api["validate_exact_allocations"](dict(row,state=state,cleanup="quarantined"))
+            # Completed historical records retain their exact focus and PG custody shape.
+            complete=row_for(api,"shared",2,2)
+            complete["engine_pin"]["version"]=historical
+            if historical=="1.5.0":complete.pop("consumer_swap_witness")
+            complete.update(state="completed",cleanup="clean",focus_indices=[],focus_allocations=[])
+            for i,a in enumerate(complete["allocations"]):
+                cid=str(i+1)*64
+                a.update(id=cid,creation="absent",pg_scope=dict(owner=["old-boot",100+i,"2"],
+                    relative="/system.slice/docker-"+cid+".scope",device=1,inode=i+2,oom=0,oom_kill=0))
+            api["validate_exact_allocations"](complete)
+            complete["allocations"][0]["pg_scope"]["oom_kill"]=1
+            with self.assertRaisesRegex(ValueError,"kernel/cleanup"):
+                api["validate_exact_allocations"](complete)
+        row=row_for(api,"shared",2,0)
+        row["engine_pin"]["version"]="1.5.1"
+        row.update(state="failed",cleanup="clean")
+        for invalid in (None,dict(row["consumer_swap_witness"],page_size_bytes=1),
+                        dict(row["consumer_swap_witness"],origin=1)):
+            with self.subTest(witness=invalid),self.assertRaisesRegex(ValueError,"paging"):
+                api["validate_exact_allocations"](dict(row,consumer_swap_witness=invalid))
+        for unknown in ("1.4.1","1.5.3","1.5.0x"):
+            with self.subTest(version=unknown),self.assertRaisesRegex(ValueError,"release pin"):
+                api["validate_exact_allocations"](dict(row,engine_pin=dict(row["engine_pin"],version=unknown)))
+
+    def test_archive_preserves_old_and_current_dual_clean_bytes_without_accepting_quarantine(self):
+        api=self.api
+        with TemporaryDirectory() as tmp:
+            state=Path(tmp); prior=row_for(api,"shared",2,0);current=row_for(api,"dot",4,0)
+            prior["engine_pin"]["version"]="1.5.1"
+            prior.update(state="failed",cleanup="quarantined");current.update(state="failed",cleanup="clean")
+            old=state/("run-"+prior["generation"]);new=state/("run-"+current["generation"])
+            for path,row in ((old,prior),(new,current)):
+                path.mkdir(mode=0o700);api["save"](path/"state.json",row)
+            api["mark_profile_records"](state)
+            scope=Mock();inventory=Mock(return_value=[])
+            with patch.dict(api,{"owner_alive":lambda *_:False,"tagged_processes":lambda *_:[],
+                                "require_dual_scope_absent":scope,"docker_inventory":inventory}):
+                with self.assertRaisesRegex(ValueError,"release pin"):
+                    api["archive_clean_profiles"](state)
+                self.assertTrue(old.exists());self.assertTrue(new.exists())
+                self.assertTrue((state/api["PROFILE_MARKER"]).exists())
+                scope.assert_not_called();inventory.assert_not_called()
+                prior["cleanup"]="clean";api["save"](old/"state.json",prior)
+                stored={path.name:(path/"state.json").read_bytes() for path in (old,new)}
+                self.assertEqual(api["archive_clean_profiles"](state),2)
+                self.assertFalse((state/api["PROFILE_MARKER"]).exists())
+                self.assertGreaterEqual(scope.call_count,4);self.assertGreaterEqual(inventory.call_count,4)
+                for path in (old,new):
+                    archived=state/api["PROFILE_ARCHIVE"]/path.name
+                    self.assertFalse(path.exists())
+                    self.assertEqual((archived/"state.json").read_bytes(),stored[path.name])
+                    self.assertEqual(api["profile_archive_manifest"](archived),
+                                     api["read"](archived.parent/(archived.name+".manifest.json")))
 
     def test_delayed_actual_counter_read_cannot_understate_positive_gap(self):
         w=self.step(None,.3,before_at=0,before_end_at=.1,after_at=.2)
