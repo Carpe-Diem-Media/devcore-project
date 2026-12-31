@@ -372,3 +372,41 @@ class DualProfileTests(TestCase):
                   patch.object(api["time"],"sleep",side_effect=lambda seconds:now.__setitem__(0,now[0]+seconds)),
                   self.assertRaisesRegex(ValueError,"cadence was interrupted")):
                 api["dual_preflight"](Path(tmp),Path(tmp),row)
+
+    def test_dual_archive_always_holds_original_common_inode_when_root_exists(self):
+        api=engine()
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp);path=root/"parallel.lock"
+            with patch.dict(api,{"consumer_mode_root":lambda:root}):
+                # No initial mode still requires real original EX.
+                with api["dual_archive_exclusion"]() as held:
+                    self.assertTrue(held)
+                    with self.assertRaises(ValueError):
+                        with api["lock"](path,wait=0,shared=True):
+                            self.fail("archive must exclude shared outer reservation")
+                api["save"](root/"full-lease.json",{"schema":1})
+                with api["dual_archive_exclusion"]() as held:
+                    self.assertTrue(held)
+            with patch.dict(api,{"consumer_mode_root":lambda:root/"absent"}):
+                with api["dual_archive_exclusion"]() as held:
+                    self.assertFalse(held)
+
+    def test_dual_pg_absence_requires_actual_old_scope_and_pid_birth_absence(self):
+        api=engine();row=row_for(api,"dot",2,2);allocation=row["allocations"][0]
+        allocation["id"]="a"*64
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp)/"cgroup";root.mkdir();(root/"cgroup.controllers").write_text("memory cpu")
+            proc=Path(tmp)/"proc";(proc/"99").mkdir(parents=True)
+            relative="/system.slice/docker-"+allocation["id"]+".scope"
+            leaf=root/relative.lstrip("/");leaf.mkdir(parents=True)
+            allocation["pg_scope"]=dict(owner=[api["BOOT"],99,"123"],relative=relative,
+                                         device=leaf.stat().st_dev,inode=leaf.stat().st_ino,oom=0,oom_kill=0)
+            (leaf/"cgroup.events").write_text("populated 1")
+            with self.assertRaisesRegex(ValueError,"scope still populated"):
+                api["require_dual_pg_absence"](allocation,proc=proc,root=root)
+            (leaf/"cgroup.events").write_text("populated 0")
+            (proc/"99"/"stat").write_text("99 (postgres) "+" ".join(["S"]+["0"]*18+["123"]))
+            with self.assertRaisesRegex(ValueError,"exact process still present"):
+                api["require_dual_pg_absence"](allocation,proc=proc,root=root)
+            (proc/"99"/"stat").write_text("99 (postgres) "+" ".join(["S"]+["0"]*18+["124"]))
+            api["require_dual_pg_absence"](allocation,proc=proc,root=root)

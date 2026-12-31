@@ -3235,7 +3235,8 @@ def require_dual_consumer(row, args):
     for pid in (owner[1],os.getpid()):
         consumer_held_lock(common,pid,fds[0],"READ")
         consumer_held_lock(root/"dual-four-v1"/(lane+".lock"),pid,fds[1],"WRITE")
-    require(strict_consumer_json(record_path)==record and strict_consumer_json(root/"full-lease.json")==mode,
+    require(strict_consumer_json(record_path)==record and strict_consumer_json(root/"full-lease.json")==mode
+            and process_identity(owner[1])==owner and process_identity(os.getpid())==row["owner"],
             "dual consumer authority changed during validation")
     return {"mode":mode["mode"],"engine_pin":pin}
 
@@ -3318,8 +3319,8 @@ def dual_owner_scope(row, *, proc=Path("/proc"), root=DUAL_CGROUP):
     reported_anon = int(counters["anon"])
     swap = int((leaf / "memory.swap.current").read_text())
     require(0 <= first_current <= scope["memory_max"] and 0 <= current <= scope["memory_max"]
-            and reported_anon >= 0 and swap == 0,
-            "dual application scope exceeds its kernel limits")
+            and reported_anon >= 0 and swap == 0 and int(events["oom"])==int(events["oom_kill"])==0,
+            "dual application scope exceeds its kernel limits or has prior OOM evidence")
     # Accounting gauges are not atomic. A racing anonymous/current reading
     # can only reduce the credit, never invent available memory.
     anon = min(reported_anon, first_current, current)
@@ -3801,6 +3802,39 @@ def dual_pg_scope(allocation, info=None, *, proc=Path("/proc"), root=DUAL_CGROUP
     return actual
 
 
+def require_dual_pg_absence(allocation, *, proc=Path("/proc"), root=DUAL_CGROUP):
+    pg=allocation.get("pg_scope")
+    if pg is None:
+        # Never submitted or unknown create reconciled using exact physical
+        # ID/name/label/port; no invented kernel identity.
+        return
+    cid=allocation["id"]
+    require(isinstance(pg,dict) and set(pg)=={"owner","relative","device","inode","oom","oom_kill"}
+            and isinstance(cid,str) and re.fullmatch(r"[0-9a-f]{64}",cid)
+            and isinstance(pg["relative"],str)
+            and type(pg["device"]) is int and type(pg["inode"]) is int and pg["inode"]>0
+            and isinstance(pg["owner"],list) and len(pg["owner"])==3 and isinstance(pg["owner"][0],str)
+            and type(pg["owner"][1]) is int and pg["owner"][1]>0
+            and isinstance(pg["owner"][2],str) and pg["owner"][2].isdigit(),
+            "invalid retained dual PostgreSQL kernel identity")
+    path=Path(pg["relative"])
+    require(path.name in (cid,"docker-"+cid+".scope"),"dual PostgreSQL scope is not the exact Docker cgroup root")
+    leaf=dual_cgroup_path(str(path),root)
+    metadata=archive_lstat(leaf)
+    if metadata is not None:
+        require((metadata.st_dev,metadata.st_ino)==(pg["device"],pg["inode"])
+                and dict(line.split() for line in (leaf/"cgroup.events").read_text().splitlines()).get("populated")=="0",
+                "dual PostgreSQL kernel scope still populated or rebound")
+    boot,pid,birth=pg["owner"]
+    if boot==BOOT:
+        try:
+            fields=(proc/str(pid)/"stat").read_text().rsplit(")",1)[1].split()
+        except (FileNotFoundError,ProcessLookupError):
+            pass
+        else:
+            require(fields[19]!=birth,"dual PostgreSQL exact process still present")
+
+
 def create_database(row, allocation, settings, run, env, observe):
     require(type(allocation["port"]) is int and allocation["port"] in profile_ports(row)
             and allocation["port"] not in PROTECTED_PORTS, "unapproved disposable database port")
@@ -3952,6 +3986,7 @@ def cleanup(row, run, deadline=None):
                     and not docker_inventory(f"name=^/{allocation['name']}$",env,remaining())
                     and not owned_containers(allocation,env,remaining()),
                     "dual generation allocation still present")
+            require_dual_pg_absence(allocation)
         ports=available_ports(set(),profile_ports(row))
         require(not docker_inventory(f"label={LABEL}={generation}",env,remaining())
                 and all(a["port"] in ports for a in row["allocations"]),
@@ -4146,27 +4181,30 @@ def admit_dual(state, run, row, preferred, deadline, pressure):
 @contextmanager
 def dual_archive_exclusion():
     root=consumer_mode_root()
-    mode=strict_consumer_json(root/"full-lease.json",missing=True)
-    if mode is None or mode.get("schema")==1:
-        # Recheck under canonical profile-operation lock held by caller.
-        yield
+    root_info=archive_lstat(root)
+    if root_info is None:
+        # Caller must recheck absence after acquiring actual profile EX.
+        # A newly appearing root is never silently treated as legacy.
+        yield False
         return
-    require(mode.get("schema")==2 and mode.get("kind")=="newyou-dual-four-v1",
-            "unknown dual consumer migration record")
+    require(stat.S_ISDIR(root_info.st_mode) and root.resolve()==root and root_info.st_uid==os.getuid()
+            and root_info.st_mode&0o077==0,"unsafe dual consumer root before archive")
     with lock(root/"parallel.lock",wait=0):
-        require(strict_consumer_json(root/"full-lease.json")==mode,
-                "dual consumer migration changed during archive")
-        for lane in DUAL_PROFILES:
-            record=strict_consumer_json(root/"dual-four-v1"/(lane+".json"),missing=True)
-            if record is None:
-                continue
-            require(record.get("mode")==mode.get("mode") and record.get("lane")==lane
-                    and record.get("status")=="clean" and record.get("drained") is True
-                    and isinstance(record.get("owner"),list) and not owner_alive(record),
-                    "dual consumer outer scope or quarantine remains charged")
-            require_dual_scope_absent({"profile":DUAL_PROFILES[lane],"lane":lane,
-                    "lane_lease":record["lease"],"requested_workers":record["requested"],"scope":record["scope"]})
-        yield
+        mode=strict_consumer_json(root/"full-lease.json",missing=True)
+        if mode is not None and mode.get("schema")!=1:
+            require(mode.get("schema")==2 and mode.get("kind")=="newyou-dual-four-v1",
+                    "unknown dual consumer migration record")
+            for lane in DUAL_PROFILES:
+                record=strict_consumer_json(root/"dual-four-v1"/(lane+".json"),missing=True)
+                if record is None:
+                    continue
+                require(record.get("mode")==mode.get("mode") and record.get("lane")==lane
+                        and record.get("status")=="clean" and record.get("drained") is True
+                        and isinstance(record.get("owner"),list) and not owner_alive(record),
+                        "dual consumer outer scope or quarantine remains charged")
+                require_dual_scope_absent({"profile":DUAL_PROFILES[lane],"lane":lane,
+                        "lane_lease":record["lease"],"requested_workers":record["requested"],"scope":record["scope"]})
+        yield True
 
 
 @contextmanager
@@ -4336,6 +4374,8 @@ def require_exact_physical_absence(run, row, env):
             and not docker_inventory(f"label={LABEL}={generation}", env, 20),
             "exact profile still owns execution resources")
     for allocation in row["allocations"]:
+        if is_dual(row):
+            require_dual_pg_absence(allocation)
         identifier = allocation["id"]
         unsubmitted = allocation["creation"] == "not-submitted" and identifier is None and row["state"] != "completed"
         require((allocation["creation"] == "absent" or unsubmitted)
@@ -4930,7 +4970,9 @@ def main(argv):
     if args.archive_clean_profiles:
         # The consumer reserves application caps even before an engine.
         # Its common exclusion must be outermost, before operation/archive.
-        with dual_archive_exclusion(), profile_operation(home):
+        with dual_archive_exclusion() as common_held, profile_operation(home):
+            require(common_held or archive_lstat(consumer_mode_root()) is None,
+                    "dual consumer root appeared before archive; retry through original common lock")
             count = archive_clean_profiles(state)
         print(f"Preserved {count} clean exact-profile verification record(s) for rollback.")
         return 0
