@@ -517,3 +517,29 @@ class DualProfileTests(TestCase):
         with self.assertRaisesRegex(ValueError,"omitted or altered"):
             api["bind_focus_inventory"](row,[])
         self.assertNotIn("focus_allocations",row)
+
+    def test_late_focus_forced_observation_failure_never_seals_or_cleans_as_success(self):
+        api=engine();row=row_for(api,"dot",2,2);row["state"]="preparing"
+        row["requested_focus_indices"]=[0]
+        api["bind_focus_inventory"](row,[0]);allocation=row["focus_allocations"][0]
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp);work=root/"work";work.mkdir();inputs=work/"inputs";inputs.mkdir();evidence=root/"evidence";evidence.mkdir()
+            def create(*_):
+                allocation.update(id="a"*64,creation="verified",pg_scope={})
+                return {}
+            def phase(name,request,*_,**_options):
+                return {"status":"accepted"} if name=="capacity" else {
+                    "status":"passed","focus_index":0,"allocation":allocation["identity"]}
+            cleanup=Mock(side_effect=AssertionError("no success cleanup after failed final actual guard"))
+            observe=Mock(side_effect=[None,api["ExecutionLimit"]("late owned pressure")])
+            with (patch.dict(api,{"dual_recheck":lambda *_:None,"checkout":lambda origin,target,*_:target.mkdir(),
+                                  "copy_cache":lambda *_a,**_kw:None,"create_database":create,
+                                  "cleanup_allocation":cleanup,"tagged_processes":lambda *_:[],
+                                  "adopted_processes":lambda:[]}),
+                  self.assertRaisesRegex(api["ExecutionLimit"],"late owned pressure")):
+                api["execute_dual_focuses"](root,evidence,row,root,work,inputs,[],{}, {},phase,observe)
+            cleanup.assert_not_called()
+            self.assertEqual(observe.call_count,2)
+            self.assertFalse(allocation["focus_clean"])
+            self.assertFalse(allocation.get("cleanup_intent",False))
+            self.assertIsNone(allocation["focus_receipt_sha256"])
