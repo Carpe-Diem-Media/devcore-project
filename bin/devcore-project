@@ -2811,7 +2811,8 @@ def lock(path, wait=30, *, shared=False):
                 checkpoint()
                 require(time.monotonic() < deadline, "timed out acquiring verification lock")
                 time.sleep(0.05)
-        yield
+        require(os.path.samestat(info,path.lstat()),"verification lock inode changed")
+        yield fd
     finally:
         os.close(fd)
 
@@ -3128,6 +3129,124 @@ def is_dual(row):
     return row.get("profile") in DUAL_PORTS
 
 
+def consumer_mode_root():
+    return Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()/".local/state/newyou-verification-v1"
+
+
+def strict_consumer_json(path, *, missing=False):
+    info=archive_lstat(path)
+    if info is None and missing:
+        return None
+    require(info is not None and stat.S_ISREG(info.st_mode) and info.st_uid==os.getuid()
+            and info.st_mode&0o077==0 and info.st_nlink==1, "unsafe dual consumer custody")
+    def unique(pairs):
+        obj=dict(pairs)
+        require(len(obj)==len(pairs),"duplicate dual consumer field")
+        return obj
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,"r") as stream:
+        require(os.path.samestat(info,os.fstat(stream.fileno())), "dual consumer record changed")
+        payload=stream.read(2*1024*1024+1)
+        require(len(payload)<=2*1024*1024,"oversized dual consumer record")
+        return json.loads(payload,object_pairs_hook=unique)
+
+
+def consumer_held_lock(path,pid,fd,mode):
+    require(type(fd) is int and fd>=0,"invalid dual consumer descriptor")
+    info=path.lstat(); endpoint=Path(f"/proc/{pid}/fd/{fd}")
+    require(stat.S_ISREG(info.st_mode) and info.st_uid==os.getuid()
+            and info.st_mode&0o077==0 and info.st_nlink==1 and os.path.samestat(info,endpoint.stat()),
+            "dual consumer descriptor refers to another lock")
+    matches=[]
+    for line in Path(f"/proc/{pid}/fdinfo/{fd}").read_text().splitlines():
+        fields=line.split()
+        if len(fields)!=9 or fields[:1]!=["lock:"] or fields[2:5]!=["FLOCK","ADVISORY",mode]:
+            continue
+        dev=fields[6].split(":")
+        if len(dev)==3 and fields[7:]==["0","EOF"] and (int(dev[0],16),int(dev[1],16),int(dev[2]))==(
+                os.major(info.st_dev),os.minor(info.st_dev),info.st_ino):
+            matches.append(fields)
+    require(len(matches)==1 and os.path.samestat(info,path.lstat()) and os.path.samestat(info,endpoint.stat()),
+            "dual consumer descriptor is not actually held")
+
+
+def parent_identity_matches(owner,pid):
+    seen=set()
+    while pid>1 and pid not in seen:
+        seen.add(pid)
+        if process_identity(pid)==owner:
+            return True
+        try:
+            pid=int(Path(f"/proc/{pid}/stat").read_text().rsplit(")",1)[1].split()[1])
+        except (FileNotFoundError,ProcessLookupError,PermissionError):
+            return False
+    return False
+
+
+def require_dual_consumer(row, args):
+    """Genuine coordinated lease before any heavy candidate setup."""
+    root=consumer_mode_root()
+    for directory in (root,root/"dual-four-v1"):
+        info=directory.lstat()
+        require(stat.S_ISDIR(info.st_mode) and directory.resolve()==directory and info.st_uid==os.getuid()
+                and info.st_mode&0o077==0,"unsafe dual consumer directory")
+    mode=strict_consumer_json(root/"full-lease.json")
+    require(isinstance(mode,dict) and mode.get("schema")==2 and type(mode["schema"]) is int
+            and mode.get("kind")=="newyou-dual-four-v1" and mode.get("phase")=="active"
+            and re.fullmatch(r"[0-9a-f]{32}",mode.get("mode","")),"dual consumer mode is not active")
+    pin=mode.get("pin")
+    require(isinstance(pin,dict) and set(pin)=={"version","release","sha256"} and pin["version"]=="1.5.0"
+            and isinstance(pin["release"],str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}",pin["release"])
+            and isinstance(pin["sha256"],str) and re.fullmatch(r"[0-9a-f]{64}",pin["sha256"]),
+            "dual consumer engine pin invalid")
+    installed=Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()/".local/bin/devcore-project"
+    info=installed.lstat()
+    require(stat.S_ISREG(info.st_mode) and installed.resolve()==installed and info.st_uid==os.getuid()
+            and info.st_mode&0o022==0 and info.st_nlink==1,"unsafe dual installed engine")
+    with installed.open("rb") as stream:
+        require(os.path.samestat(info,os.fstat(stream.fileno()))
+                and hashlib.file_digest(stream,"sha256").hexdigest()==pin["sha256"],
+                "dual installed engine digest does not match authorized mode")
+    common=root/"parallel.lock"; lock_info=common.lstat()
+    require(mode.get("common_identity")==[lock_info.st_dev,lock_info.st_ino],"dual mode common inode differs")
+    lane,lease=row["lane"],row["lane_lease"]
+    record_path=root/"dual-four-v1"/(lane+".json")
+    record=strict_consumer_json(record_path)
+    require(isinstance(record,dict) and record.get("schema")==1 and type(record["schema"]) is int
+            and record.get("mode")==mode["mode"] and record.get("lane")==lane and record.get("lease")==lease
+            and record.get("status")=="active" and record.get("checkout")==row["checkout"]
+            and record.get("scope")==row["scope"] and type(record.get("requested")) is int
+            and record["requested"]==row["requested_workers"] and type(record.get("seed")) is int
+            and record["seed"]==args.seed and type(record.get("deep")) is bool and record["deep"]==args.deep,
+            "dual consumer invocation differs from the active lane reservation")
+    binding=record.get("binding")
+    require(isinstance(binding,dict) and set(binding)=={"head","tree","base","merge_base"}
+            and {k:binding[k] for k in ("head","tree")}==row["source"]
+            and all(isinstance(v,str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}",v) for v in binding.values()),
+            "dual consumer source binding differs")
+    owner,operation,fds=record.get("owner"),record.get("operation"),record.get("fds")
+    require(isinstance(owner,list) and len(owner)==3 and owner[1]!=os.getpid()
+            and process_identity(owner[1])==owner and parent_identity_matches(owner,os.getpid())
+            and isinstance(operation,dict) and operation.get("kind")=="engine"
+            and operation.get("phase")=="launched" and operation.get("launch")==row["owner"]
+            and operation.get("generation") is None
+            and isinstance(fds,list) and len(fds)==2 and fds[0]!=fds[1],
+            "dual canonical launch identity is not authorized")
+    for pid in (owner[1],os.getpid()):
+        consumer_held_lock(common,pid,fds[0],"READ")
+        consumer_held_lock(root/"dual-four-v1"/(lane+".lock"),pid,fds[1],"WRITE")
+    require(strict_consumer_json(record_path)==record and strict_consumer_json(root/"full-lease.json")==mode,
+            "dual consumer authority changed during validation")
+    return {"mode":mode["mode"],"engine_pin":pin}
+
+
+def reject_ordinary_during_dual_mode():
+    mode=strict_consumer_json(consumer_mode_root()/"full-lease.json",missing=True)
+    require(mode is None or (isinstance(mode,dict) and mode.get("schema")==1
+            and mode.get("kind")!="newyou-dual-four-v1"),
+            "ordinary verification is unavailable during coordinated dual mode")
+
+
 def dual_scope_name(lane, lease):
     require(lane in DUAL_PROFILES and isinstance(lease, str)
             and re.fullmatch(r"[0-9a-f]{32}", lease), "invalid dual lane custody")
@@ -3324,12 +3443,15 @@ def dual_preflight(state, run, row):
             current = dual_host_frame(state, row)
             current["observed_at"] = time.monotonic()
             samples.append(current)
+            if len(samples)>1:
+                span=current["observed_at"]-samples[-2]["observed_at"]
+                require(4.5<=span<=6.0,"dual pressure observation cadence was interrupted")
             require(dual_capacity(current, [row], 2), "dual lane preflight capacity or pressure is insufficient")
             require(current["swap_out"] == samples[0]["swap_out"], "dual lane preflight observed host swap-out")
             require(current["affinity"] == samples[0]["affinity"] and current["cpu_limits"] == samples[0]["cpu_limits"]
                     and current["cpus"] == samples[0]["cpus"], "dual lane CPU capacity changed")
-        require(samples[-1]["observed_at"] - samples[0]["observed_at"] >= 119.9,
-                "dual lane pressure observation did not span 120 seconds")
+        require(len(samples)==25 and 119.9<=samples[-1]["observed_at"]-samples[0]["observed_at"]<=125,
+                "dual lane pressure observation did not span a complete bounded 120 seconds")
         return samples[-1]
     finally:
         save(run / "exact-profile-preflight.json", {"profile": row["profile"],
@@ -3431,6 +3553,12 @@ def validate_exact_allocations(row):
     allocations = row["allocations"]
     if is_dual(row):
         validate_dual_binding(row)
+        pin=row.get("engine_pin")
+        require(isinstance(row.get("consumer_mode"),str) and re.fullmatch(r"[0-9a-f]{32}",row["consumer_mode"])
+                and isinstance(pin,dict) and set(pin)=={"version","release","sha256"} and pin["version"]=="1.5.0"
+                and isinstance(pin["release"],str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}",pin["release"])
+                and isinstance(pin["sha256"],str) and re.fullmatch(r"[0-9a-f]{64}",pin["sha256"]),
+                "dual canonical record lacks exact consumer mode and release pin")
         counts = (0, 2, 4) if row["requested_workers"] == 4 else (0, 2)
     else:
         counts = (0, len(ports))
@@ -3453,6 +3581,16 @@ def validate_exact_allocations(row):
                     and a.get("creation") in ("not-submitted", "uncertain", "verified", "absent")
                     for a in allocations),
             "invalid exact profile allocation identity or port")
+    if is_dual(row) and row.get("state")=="completed":
+        for a in allocations:
+            pg=a.get("pg_scope")
+            require(isinstance(pg,dict) and set(pg)=={"owner","relative","device","inode","oom","oom_kill"}
+                    and isinstance(pg["owner"],list) and len(pg["owner"])==3 and isinstance(pg["relative"],str)
+                    and isinstance(a["id"],str) and any(part in (a["id"],"docker-"+a["id"]+".scope")
+                        for part in Path(pg["relative"]).parts)
+                    and type(pg["device"]) is int and type(pg["inode"]) is int and pg["inode"]>0
+                    and type(pg["oom"]) is int and type(pg["oom_kill"]) is int and pg["oom"]==pg["oom_kill"]==0
+                    and a["creation"]=="absent", "completed dual allocation lacks exact kernel/cleanup evidence")
 
 
 def available_ports(reserved, ports=PORTS):
@@ -3610,6 +3748,59 @@ def database_marker(container, env, role, name, marker):
     require(actual == f"{marker}:{role}:true", "disposable PostgreSQL marker or role mismatch")
 
 
+def known_container_process(pid, proc=Path("/proc")):
+    """Read start identity of only the actual Docker-inspected container PID.
+    Unlike application ownership, an approved PostgreSQL PID may run under
+    the container's different host UID; no command line/environment is read.
+    """
+    require(type(pid) is int and pid>0,"invalid Docker process identity")
+    fields=(proc/str(pid)/"stat").read_text().rsplit(")",1)[1].split()
+    require(fields[0]!="Z","Docker process exited")
+    return [BOOT,pid,fields[19]]
+
+
+def dual_pg_scope(allocation, info=None, *, proc=Path("/proc"), root=DUAL_CGROUP):
+    cid=allocation["id"]
+    prior=allocation.get("pg_scope")
+    if info is not None:
+        require(info["Id"]==cid and info.get("Name")=="/"+allocation["name"]
+                and info.get("State",{}).get("Running") is True,"dual PostgreSQL runtime identity differs")
+        pid=info["State"]["Pid"]
+        host=info.get("HostConfig",{})
+        require(host.get("Memory")==DUAL_PG_MEMORY and host.get("MemorySwap")==DUAL_PG_MEMORY
+                and host.get("NanoCpus")==DUAL_PG_CPU_MILLI*1_000_000,
+                "configured dual PostgreSQL hard caps differ")
+    else:
+        require(isinstance(prior,dict),"dual PostgreSQL kernel custody missing")
+        pid=prior["owner"][1]
+    owner=known_container_process(pid,proc)
+    lines=(proc/str(pid)/"cgroup").read_text().splitlines()
+    members=[Path(line[3:]) for line in lines if line.startswith("0::")]
+    require(len(members)==1 and members[0].is_absolute() and ".." not in members[0].parts,
+            "dual PostgreSQL cgroup membership unavailable")
+    parts=members[0].parts
+    indexes=[i for i,part in enumerate(parts) if part in (cid,"docker-"+cid+".scope")]
+    require(len(indexes)==1,"dual PostgreSQL cgroup root ownership is ambiguous")
+    relative=str(Path(*parts[:indexes[0]+1]))
+    leaf=dual_cgroup_path(relative,root)
+    metadata=leaf.stat()
+    quota,period=(leaf/"cpu.max").read_text().split()
+    require(quota.isdecimal() and period.isdecimal() and int(period)>0
+            and int(quota)*1000==DUAL_PG_CPU_MILLI*int(period)
+            and int((leaf/"memory.max").read_text())==DUAL_PG_MEMORY
+            and int((leaf/"memory.swap.max").read_text())==0
+            and int((leaf/"memory.swap.current").read_text())==0,
+            "actual dual PostgreSQL kernel hard caps differ")
+    events=dict(line.split() for line in (leaf/"memory.events").read_text().splitlines())
+    actual={"owner":owner,"relative":relative,"device":metadata.st_dev,"inode":metadata.st_ino,
+            "oom":int(events["oom"]),"oom_kill":int(events["oom_kill"])}
+    require(actual["oom"]==0 and actual["oom_kill"]==0 and (prior is None or actual==prior)
+            and known_container_process(pid,proc)==owner
+            and (proc/str(pid)/"cgroup").read_text().splitlines()==lines
+            and os.path.samestat(metadata,leaf.stat()),"dual PostgreSQL cgroup identity or OOM state changed")
+    return actual
+
+
 def create_database(row, allocation, settings, run, env, observe):
     require(type(allocation["port"]) is int and allocation["port"] in profile_ports(row)
             and allocation["port"] not in PROTECTED_PORTS, "unapproved disposable database port")
@@ -3643,7 +3834,7 @@ def create_database(row, allocation, settings, run, env, observe):
     allocation["id"] = container
     save(run / "state.json", row)
     info = container_info(container, env)
-    verify_ownership(info, row["generation"], allocation)
+    verify_ownership(info, row["generation"], allocation,exact_name=is_dual(row))
     if is_dual(row):
         host = info.get("HostConfig", {})
         require(host.get("Memory") == DUAL_PG_MEMORY and host.get("MemorySwap") == DUAL_PG_MEMORY
@@ -3654,6 +3845,11 @@ def create_database(row, allocation, settings, run, env, observe):
     command((*DOCKER, "start", container), env=env, timeout=30)
     require(command((*DOCKER, "port", container, "5432/tcp"), env=env) ==
             f"127.0.0.1:{allocation['port']}", "Docker bound an unexpected endpoint")
+    if is_dual(row):
+        running=container_info(container,env)
+        verify_ownership(running,row["generation"],allocation,exact_name=True)
+        allocation["pg_scope"]=dual_pg_scope(allocation,running)
+        save(run/"state.json",row)
     for _ in range(60):
         observe()
         ready = command((*DOCKER, "exec", container, "pg_isready", "-h", "127.0.0.1", "-q"),
@@ -3677,11 +3873,16 @@ def create_database(row, allocation, settings, run, env, observe):
             "DEVCORE_VERIFY_DB_PASSWORD": password, "DEVCORE_VERIFY_DB_ID": allocation["identity"]}
 
 
-def verify_ownership(info, generation, allocation):
+def verify_ownership(info, generation, allocation, *, exact_name=False):
     labels = (info["Config"]["Labels"] or {}) if info else {}
     require(labels.get(LABEL) == generation and
             (allocation.get("creation") is None or labels.get(ALLOCATION_LABEL) == allocation["identity"]),
             "refused to clean a container with different ownership")
+    if exact_name:
+        require(info.get("Name")=="/"+allocation["name"]
+                and (allocation["id"] is None or info.get("Id")==allocation["id"])
+                and labels.get(ALLOCATION_LABEL)==allocation["identity"],
+                "dual container name/id/allocation differs")
 
 
 def cleanup(row, run, deadline=None):
@@ -3726,7 +3927,7 @@ def cleanup(row, run, deadline=None):
                 continue
             info = matches[0]
         if info is not None:
-            verify_ownership(info, generation, allocation)
+            verify_ownership(info, generation, allocation,exact_name=is_dual(row))
             identifier = info["Id"]
             allocation["id"] = identifier
             # Persist the exact ID before attempting removal so recovery
@@ -3741,6 +3942,20 @@ def cleanup(row, run, deadline=None):
         save(run / "state.json", row)
     if unresolved:
         return False
+    if is_dual(row) and row["allocations"]:
+        # Check every assigned member, including proven not-submitted rows.
+        # No terminal-clean state before independent exact label/name/ID and
+        # loopback absence of the entire generation.
+        for allocation in row["allocations"]:
+            cid=allocation["id"]
+            require((cid is None or container_info(cid,env,remaining()) is None)
+                    and not docker_inventory(f"name=^/{allocation['name']}$",env,remaining())
+                    and not owned_containers(allocation,env,remaining()),
+                    "dual generation allocation still present")
+        ports=available_ports(set(),profile_ports(row))
+        require(not docker_inventory(f"label={LABEL}={generation}",env,remaining())
+                and all(a["port"] in ports for a in row["allocations"]),
+                "dual generation label or port still occupied")
     temporary = run / "work"
     if temporary.exists():
         shutil.rmtree(temporary)
@@ -3849,7 +4064,7 @@ def require_profile_marker(marker):
             "invalid exact profile rollback marker")
 
 
-def admit(state, run, row, preferred, deadline, *, pressure=None):
+def admit(state, run, row, preferred, deadline, *, pressure=None, ordinary_guard=None):
     exact = row.get("profile") == EXACT_EIGHT
     dual = is_dual(row)
     require((pressure is not None) == (exact or dual), "extended profile preflight binding missing")
@@ -3859,6 +4074,8 @@ def admit(state, run, row, preferred, deadline, *, pressure=None):
         check_cancelled()
         with lock(state / "admission.lock", wait=max(0, deadline - time.monotonic())):
             check_cancelled()
+            if ordinary_guard is not None:
+                ordinary_guard()
             active = reconcile(state, run, min(deadline, time.monotonic() + 3))
             waiting = [item for item in active if item["state"] == "waiting"]
             older = min(waiting, key=lambda item: (item["queued"], item["generation"]))
@@ -3924,6 +4141,32 @@ def admit_dual(state, run, row, preferred, deadline, pressure):
                 return
         require(time.monotonic() < deadline, "dual lane resource admission timed out")
         time.sleep(0.25)
+
+
+@contextmanager
+def dual_archive_exclusion():
+    root=consumer_mode_root()
+    mode=strict_consumer_json(root/"full-lease.json",missing=True)
+    if mode is None or mode.get("schema")==1:
+        # Recheck under canonical profile-operation lock held by caller.
+        yield
+        return
+    require(mode.get("schema")==2 and mode.get("kind")=="newyou-dual-four-v1",
+            "unknown dual consumer migration record")
+    with lock(root/"parallel.lock",wait=0):
+        require(strict_consumer_json(root/"full-lease.json")==mode,
+                "dual consumer migration changed during archive")
+        for lane in DUAL_PROFILES:
+            record=strict_consumer_json(root/"dual-four-v1"/(lane+".json"),missing=True)
+            if record is None:
+                continue
+            require(record.get("mode")==mode.get("mode") and record.get("lane")==lane
+                    and record.get("status")=="clean" and record.get("drained") is True
+                    and isinstance(record.get("owner"),list) and not owner_alive(record),
+                    "dual consumer outer scope or quarantine remains charged")
+            require_dual_scope_absent({"profile":DUAL_PROFILES[lane],"lane":lane,
+                    "lane_lease":record["lease"],"requested_workers":record["requested"],"scope":record["scope"]})
+        yield
 
 
 @contextmanager
@@ -4024,6 +4267,29 @@ def require_dual_scope_absent(row):
         require(info.st_ino == scope["inode"] and info.st_dev == scope["device"]
                 and dict(line.split() for line in (path / "cgroup.events").read_text().splitlines()).get("populated") == "0",
                 "dual application scope is still populated or rebound")
+
+
+@contextmanager
+def dual_recovery_exclusion(state,generation):
+    """Coordinate only exact target lane; never acquire peer lane or sweep it."""
+    require(re.fullmatch(r"[0-9a-f]{32}",generation),"invalid dual recovery generation")
+    row=read_run(state/("run-"+generation))
+    require(is_dual(row),"not a dual recovery generation")
+    root=consumer_mode_root()
+    with lock(root/"parallel.lock",wait=0,shared=True):
+        mode=strict_consumer_json(root/"full-lease.json")
+        require(mode.get("kind")=="newyou-dual-four-v1" and mode.get("schema")==2
+                and mode.get("mode")==row["consumer_mode"] and mode.get("pin")==row["engine_pin"],
+                "dual recovery consumer mode differs")
+        lane=row["lane"]
+        with lock(root/"dual-four-v1"/(lane+".lock"),wait=0):
+            outer=strict_consumer_json(root/"dual-four-v1"/(lane+".json"))
+            require(outer.get("lease")==row["lane_lease"] and outer.get("mode")==row["consumer_mode"]
+                    and outer.get("lane")==lane and outer.get("scope")==row["scope"]
+                    and outer.get("operation",{}).get("launch")==row["owner"]
+                    and isinstance(outer.get("owner"),list) and not owner_alive(outer),
+                    "dual recovery is not the exact abandoned consumer lane")
+            yield
 
 
 def recover_dual_generation(state, generation, confirmation=None):
@@ -4421,6 +4687,12 @@ def execution_guard(state, generation, timeout, row=None):
                 if (initial["scope"] != current["scope"]
                         or current["oom"] != initial["oom"] or current["oom_kill"] != initial["oom_kill"]):
                     raise ExecutionLimit("dual application scope changed or exceeded its hard memory budget")
+                # Existing exact Docker allocation is verified against its
+                # actual cgroup and process on each bounded interval. Before
+                # the post-start proof, no credential or app task is allowed.
+                for allocation in row["allocations"]:
+                    if allocation.get("pg_scope") is not None and allocation["creation"]=="verified":
+                        dual_pg_scope(allocation)
             admitted = row["admission"]
             if (measured["cpus"] != admitted["cpus"] or measured["affinity"] != admitted["affinity"]
                     or measured["cpu_limits"] != admitted["cpu_limits"]):
@@ -4547,7 +4819,7 @@ def execute(state, run, row, source, args, observe):
                 "cache root overlays tracked or existing project state")
     key = cache_signature(control, args.adapter, settings, env)
     if dual:
-        key = digest([key, "dual-four-v1", "1.5.0"])
+        key = digest([key, "dual-four-v1", row["engine_pin"]["sha256"]])
     row["cache"] = prepare_cache(private(state / "cache"), control, key, paths,
                                  lambda: phase("prepare"), args.cold, env)
     inputs = private(workspace / "inputs")
@@ -4656,17 +4928,21 @@ def main(argv):
     state = private(home / ".local/state/devcore-verification-v1")
     require("," not in str(state), "verification state path contains a Docker mount delimiter")
     if args.archive_clean_profiles:
-        with profile_operation(home):
+        # The consumer reserves application caps even before an engine.
+        # Its common exclusion must be outermost, before operation/archive.
+        with dual_archive_exclusion(), profile_operation(home):
             count = archive_clean_profiles(state)
         print(f"Preserved {count} clean exact-profile verification record(s) for rollback.")
         return 0
     if args.recover:
         if args.recover_dual_generation is not None:
-            with profile_operation(home, shared=True):
+            with dual_recovery_exclusion(state,args.recover_dual_generation),profile_operation(home, shared=True):
                 recover_dual_generation(state, args.recover_dual_generation, args.confirm_drained_absent)
             print("Scoped dual verification recovery complete.")
             return 0
+        reject_ordinary_during_dual_mode()
         with lock(state / "admission.lock"):
+            reject_ordinary_during_dual_mode()
             if args.confirm_drained_absent is not None:
                 generation = args.confirm_drained_absent.split(":", 1)[0]
                 require(re.fullmatch(r"[0-9a-f]{32}", generation), "invalid generation confirmation")
@@ -4680,11 +4956,13 @@ def main(argv):
         print("Verification recovery complete.")
         return 0
     if args.exact_workers is not None:
+        reject_ordinary_during_dual_mode()
         with profile_operation(home):
             return run_verification(args, state)
     if args.dual_lane is not None:
         with profile_operation(home, shared=True):
             return run_verification(args, state)
+    reject_ordinary_during_dual_mode()
     return run_verification(args, state)
 
 
@@ -4707,6 +4985,9 @@ def run_verification(args, state):
         row.update(profile=DUAL_PROFILES[args.dual_lane], lane=args.dual_lane, lane_lease=args.lane_lease,
                    requested_workers=args.workers or 4, seed=args.seed, deep=args.deep, schedulers=2)
         row["scope"] = dual_owner_scope(row)["scope"]
+        authority=require_dual_consumer(row,args)
+        row["consumer_mode"]=authority["mode"]
+        row["engine_pin"]=authority["engine_pin"]
         # Compatibility barrier precedes every extended dual record, even a
         # planned record. Older in-flight runs are never interrupted.
         with lock(state / "admission.lock"):
@@ -4725,7 +5006,8 @@ def run_verification(args, state):
             check_cancelled()
             row["queued"] = time.monotonic_ns()
             row_state(run, row, "waiting")
-        admit(state, run, row, args.exact_workers or args.workers or 4, admission_deadline, pressure=pressure)
+        admit(state, run, row, args.exact_workers or args.workers or 4, admission_deadline, pressure=pressure,
+              ordinary_guard=None if is_dual(row) else reject_ordinary_during_dual_mode)
         observe, resources = execution_guard(state, generation, args.timeout, row if pressure is not None else None)
         EXECUTION_CHECK = observe
         history, units, durations = execute(state, run, row, source, args, observe)

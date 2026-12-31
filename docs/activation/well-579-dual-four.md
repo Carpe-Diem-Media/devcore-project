@@ -47,7 +47,7 @@ the four-worker request has 5.5 GiB maximum / 5 GiB high and 8 CPU equivalents.
 Both forbid the scope's own swap. Each admitted PostgreSQL container receives
 a 512 MiB memory/no swap hard envelope and 0.4 CPU equivalents. The engine
 checks these actual limits rather than accepting a metadata claim, and binds
-the scope's actual owner, name, inode and device. Each BEAM worker uses two
+the scope's actual owner, name, inode and device. Before database credentials or application tasks, the engine also verifies each actual running Docker PID, exact Docker identity/name/labels, its unique full-ID cgroup root, the kernel memory/swap/CPU caps and zero OOM; bounded runtime observations recheck the same scope and OOM state. Each BEAM worker uses two
 schedulers.
 
 The aggregate admission model reserves 8 GiB host headroom, 4 host CPU
@@ -59,7 +59,7 @@ Only resident anonymous memory observed in the same exact disjoint application
 scopes at both ends of the sample may be credited back against remaining
 headroom. No guessed PostgreSQL/page-cache credit, overlapping scope, stale
 affinity, or arbitrary environment claim is accepted. The host reserve remains
-an uncredited hard floor. Initial observation spans 120 seconds; reservation,
+an uncredited hard floor. Initial observation spans a complete bounded 25-sample, 120-second cadence; reservation,
 pre-execution, post-describe and pre-database checks read actual pressure and
 aggregate capacity. During execution the hard/cumulative swap and pressure
 guards remain, with a conservative high-headroom condition for the early
@@ -76,7 +76,7 @@ its own durable generation/lease/actual scope, not caller-provided environment.
 All existing exact inventory, test coverage, private work copies, exact
 database marker, cleanup and timing publication checks remain.
 
-Immutable cache keys are additionally versioned for the dual profile; neither
+Before setup the engine independently validates the actual passwd-home active mode, installed exact approved digest, producer's current durable launch identity, and actual supervisor/engine inherited common READ + lane WRITE OFD locks. Ordinary/new exact-eight admission and generic recovery reject the migrated mode. Immutable cache keys include the verified exact engine digest and dual protocol; neither
 lane shares writable builds, worktrees, databases, test results or timing
 records. Compatible cache payloads use existing verified manifests/key locks
 and separately copied/reflinked per-run work. Actual profile and selected
@@ -103,7 +103,7 @@ claims a missing generation or same-boot tag absence provided authoritative
 drain. The consumer's reviewed durable same-boot drain/recovery path must
 prove exact whole-operation process, peer, disposable scope, Docker create and
 port custody; until that exists, uncertainty prevents further dual admission.
-Archive/rollback requires every live and archived extended record to be
+The scoped cleanup additionally proves each assigned name, ID, allocation label, generation label and bound port absent, including not-submitted rows, before terminal-clean. Archive/rollback also holds the original consumer common inode exclusively and requires every outer lane drained, with every live and archived extended record to be
 terminal, dead owner, exact scope unpopulated or absent, and physical resources
 actually absent under the original locks. It is not a manual marker deletion.
 

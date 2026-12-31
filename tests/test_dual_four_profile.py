@@ -19,7 +19,8 @@ def row_for(api, lane="dot", requested=4, count=0, *, generation=None, queued=1)
     return dict(generation=generation, owner=["boot", 19 if lane == "dot" else 20, "123"],
                 checkout="/synthetic/" + lane, queued=queued, profile=profile, lane=lane,
                 lane_lease=lease, requested_workers=requested, seed=17, deep=False, schedulers=2,
-                source={"head": "c"*40, "tree": "f"*40},
+                source={"head": "c"*40, "tree": "f"*40},consumer_mode="7"*32,
+                engine_pin={"version":"1.5.0","release":"8"*40,"sha256":"9"*64},
                 state="running" if count else "waiting", cleanup="pending",
                 scope=dict(relative=f"/user.slice/user-{os.getuid()}.slice/dual/{api['dual_scope_name'](lane,lease)}",
                            device=1, inode=2 if lane == "dot" else 3, memory_max=maximum,
@@ -229,3 +230,145 @@ class DualProfileTests(TestCase):
                 with self.assertRaisesRegex(ValueError,"distinct boot"):
                     api["recover_dual_generation"](state,row["generation"])
             cleanup.assert_not_called()
+
+    def test_dual_pg_kernel_caps_and_exact_container_identity(self):
+        api=engine();row=row_for(api,"dot",2,2)
+        allocation=row["allocations"][0]; allocation["id"]="f"*64
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp)/"cgroup";root.mkdir();(root/"cgroup.controllers").write_text("memory cpu")
+            proc=Path(tmp)/"proc";(proc/"99").mkdir(parents=True)
+            relative=f"/system.slice/docker-{allocation['id']}.scope"
+            leaf=root/relative.lstrip("/");leaf.mkdir(parents=True)
+            (proc/"99"/"cgroup").write_text("0::"+relative+"\n")
+            files={"cpu.max":"40000 100000","memory.max":str(api["DUAL_PG_MEMORY"]),
+                   "memory.swap.max":"0","memory.swap.current":"0","memory.events":"oom 0\noom_kill 0\n"}
+            for name,value in files.items():(leaf/name).write_text(value)
+            info=dict(Id=allocation["id"],Name="/"+allocation["name"],State={"Running":True,"Pid":99},
+                      HostConfig={"Memory":api["DUAL_PG_MEMORY"],"MemorySwap":api["DUAL_PG_MEMORY"],
+                                  "NanoCpus":400000000})
+            with patch.dict(api,{"known_container_process":lambda *_:["boot",99,"123"]}):
+                actual=api["dual_pg_scope"](allocation,info,proc=proc,root=root)
+                self.assertEqual(actual["relative"],relative)
+                allocation["pg_scope"]=actual
+                self.assertEqual(api["dual_pg_scope"](allocation,proc=proc,root=root),actual)
+                (leaf/"memory.swap.max").write_text("4096")
+                with self.assertRaisesRegex(ValueError,"kernel hard caps"):
+                    api["dual_pg_scope"](allocation,proc=proc,root=root)
+                (leaf/"memory.swap.max").write_text("0")
+                (leaf/"memory.events").write_text("oom 1\noom_kill 0")
+                with self.assertRaisesRegex(ValueError,"OOM state changed"):
+                    api["dual_pg_scope"](allocation,proc=proc,root=root)
+
+    def test_not_submitted_dual_cleanup_still_requires_full_generation_absence(self):
+        api=engine();row=row_for(api,"dot",2,2)
+        with TemporaryDirectory() as tmp:
+            run=Path(tmp);(run/"work").mkdir()
+            inspect=Mock(return_value=[])
+            with patch.dict(api,{"BOOT":"another-boot","process_identity":lambda *_:None,
+                                 "docker_inventory":inspect,"owned_containers":lambda *_:[],
+                                 "available_ports":lambda *_:[55800,55801,55802,55803]}):
+                self.assertTrue(api["cleanup"](row,run))
+                self.assertTrue(any(f"label={api['LABEL']}={row['generation']}"==call.args[0]
+                                    for call in inspect.call_args_list))
+            (run/"work").mkdir()
+            with (patch.dict(api,{"BOOT":"another-boot","process_identity":lambda *_:None,
+                                  "docker_inventory":lambda selector,*_:([{}] if selector.startswith("label=") else []),
+                                  "owned_containers":lambda *_:[],"available_ports":lambda *_:[55800,55801]}),
+                  self.assertRaisesRegex(ValueError,"generation label or port")):
+                api["cleanup"](row,run)
+            self.assertTrue((run/"work").is_dir())
+
+    def test_dual_name_check_does_not_change_legacy_renamed_container_rule(self):
+        api=engine();row=row_for(api,"dot",2,2);allocation=row["allocations"][0]
+        allocation["id"]="a"*64
+        info=dict(Id=allocation["id"],Name="/renamed",Config={"Labels":{
+            api["LABEL"]:row["generation"],api["ALLOCATION_LABEL"]:allocation["identity"]}})
+        api["verify_ownership"](info,row["generation"],allocation)
+        with self.assertRaisesRegex(ValueError,"name/id/allocation differs"):
+            api["verify_ownership"](info,row["generation"],allocation,exact_name=True)
+
+    def test_actual_ordinary_and_dual_consumer_locks_are_not_interchangeable(self):
+        api=engine()
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp);path=root/"parallel.lock"
+            with api["lock"](path,wait=0,shared=True) as fd:
+                api["consumer_held_lock"](path,os.getpid(),fd,"READ")
+                with self.assertRaises(ValueError):
+                    api["consumer_held_lock"](path,os.getpid(),fd,"WRITE")
+            with api["lock"](path,wait=0) as fd:
+                api["consumer_held_lock"](path,os.getpid(),fd,"WRITE")
+                with self.assertRaises(ValueError):
+                    api["consumer_held_lock"](path,os.getpid(),fd,"READ")
+
+    def test_unqualified_consumer_mode_blocks_raw_ordinary_but_does_not_block_legacy(self):
+        api=engine()
+        with patch.dict(api,{"strict_consumer_json":lambda *_args,**_kw:{"schema":1}}):
+            api["reject_ordinary_during_dual_mode"]()
+        for phase in ("activating","active","rolling-back"):
+            with (patch.dict(api,{"strict_consumer_json":lambda *_args,**_kw:{"schema":2,
+                 "kind":"newyou-dual-four-v1","phase":phase}}),self.assertRaises(ValueError)):
+                api["reject_ordinary_during_dual_mode"]()
+
+    def test_genuine_dual_lease_requires_exact_digest_source_mode_launch_and_locks(self):
+        api=engine();row=row_for(api,"dot",4,0)
+        import hashlib
+        from types import SimpleNamespace
+        with TemporaryDirectory() as tmp:
+            home=Path(tmp);root=home/"state";root.mkdir(mode=0o700)
+            sub=root/"dual-four-v1";sub.mkdir(mode=0o700)
+            common=root/"parallel.lock";common.touch(mode=0o600)
+            path=home/".local/bin/devcore-project";path.parent.mkdir(parents=True)
+            path.write_bytes(b"synthetic exact executable")
+            path.chmod(0o755)
+            pin={"version":"1.5.0","release":"a"*40,"sha256":hashlib.sha256(path.read_bytes()).hexdigest()}
+            mode={"schema":2,"kind":"newyou-dual-four-v1","phase":"active","mode":"a"*32,"pin":pin,
+                  "common_identity":[common.stat().st_dev,common.stat().st_ino]}
+            owner=["boot",999999,"42"];row["owner"]=["boot",os.getpid(),"27"]
+            record=dict(schema=1,mode=mode["mode"],lane=row["lane"],lease=row["lane_lease"],status="active",
+                        checkout=row["checkout"],scope=row["scope"],requested=row["requested_workers"],
+                        seed=row["seed"],deep=row["deep"],owner=owner,fds=[3,4],
+                        binding={**row["source"],"base":"e"*40,"merge_base":"e"*40},
+                        operation=dict(kind="engine",phase="launched",launch=row["owner"],generation=None))
+            api["save"](root/"full-lease.json",mode)
+            api["save"](sub/"dot.json",record)
+            args=SimpleNamespace(seed=row["seed"],deep=row["deep"])
+            locks=Mock()
+            with (patch.object(api["pwd"],"getpwuid",return_value=SimpleNamespace(pw_dir=str(home))),
+                  patch.dict(api,{"consumer_mode_root":lambda:root,
+                                  "process_identity":lambda pid:owner if pid==owner[1] else row["owner"],
+                                  "parent_identity_matches":lambda *_:True,"consumer_held_lock":locks})):
+                self.assertEqual(api["require_dual_consumer"](row,args),{"mode":mode["mode"],"engine_pin":pin})
+                self.assertEqual(locks.call_count,4)
+                for bad in (dict(record,lease="b"*32),dict(record,mode="b"*32),
+                            dict(record,binding=dict(record["binding"],tree="e"*40)),
+                            dict(record,operation=dict(record["operation"],launch=["boot",777,"42"]))):
+                    api["save"](sub/"dot.json",bad)
+                    with self.assertRaises(ValueError):
+                        api["require_dual_consumer"](row,args)
+                api["save"](sub/"dot.json",record)
+                path.write_bytes(b"different executable")
+                with self.assertRaisesRegex(ValueError,"digest"):
+                    api["require_dual_consumer"](row,args)
+
+    def test_complete_sampling_cadence_is_not_a_catchup_burst(self):
+        api=engine();row=row_for(api,"dot",2)
+        with TemporaryDirectory() as tmp:
+            now=[0.0];counter=[0]
+            def sample(*_):
+                counter[0]+=1
+                return frame(api,25)
+            with (patch.dict(api,{"dual_host_frame":sample}),
+                  patch.object(api["time"],"monotonic",side_effect=lambda:now[0]),
+                  patch.object(api["time"],"sleep",side_effect=lambda seconds:now.__setitem__(0,now[0]+seconds))):
+                final=api["dual_preflight"](Path(tmp),Path(tmp),row)
+                self.assertEqual(counter[0],25);self.assertEqual(final["observed_at"],120)
+            now[0]=0;counter[0]=0
+            def delayed(*_):
+                counter[0]+=1
+                if counter[0]==3:now[0]+=8
+                return frame(api,25)
+            with (patch.dict(api,{"dual_host_frame":delayed}),
+                  patch.object(api["time"],"monotonic",side_effect=lambda:now[0]),
+                  patch.object(api["time"],"sleep",side_effect=lambda seconds:now.__setitem__(0,now[0]+seconds)),
+                  self.assertRaisesRegex(ValueError,"cadence was interrupted")):
+                api["dual_preflight"](Path(tmp),Path(tmp),row)
