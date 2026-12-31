@@ -3567,6 +3567,25 @@ def dual_paging_step(prior, frame, *, prelaunch):
     return witness
 
 
+def dual_preflight_first_sample(prior, frame):
+    """Align one new preflight window to its real, quiet first endpoint.
+
+    The consumer can have a partial interval before the engine starts. A
+    strictly observed unchanged bracket may align that still-quiet interval
+    with the complete engine window. This neither forgets any paging nor
+    resets a previously positive streak; unknown or positive gaps use the
+    unchanged strict paging step. Only the first engine sample calls this.
+    """
+    validate_dual_paging(prior, aligned=True)
+    witness = dual_paging_step(prior, frame, prelaunch=True)
+    if (frame["swap_before"] == frame["swap_out"] == prior["last"] == prior["interval_swap"]
+            and witness["interval_at"] == prior["interval_at"]
+            and witness["interval_at_end"] == prior["interval_at_end"]
+            and witness["streak"] == prior["streak"]):
+        witness["interval_at"], witness["interval_at_end"] = witness["last_at"], witness["last_at_end"]
+    return validate_dual_paging(witness, aligned=True)
+
+
 def dual_preflight(state, run, row):
     samples = []
     paging = validate_dual_paging(row.get("consumer_swap_witness"),aligned=True)
@@ -3584,7 +3603,8 @@ def dual_preflight(state, run, row):
                         and current["observed_at"]-previous["paging_after_at"] <= 6.0,
                         "dual pressure observation cadence was interrupted")
             require(dual_capacity(current, [row], 2), "dual lane preflight capacity or pressure is insufficient")
-            paging = dual_paging_step(paging,current,prelaunch=True)
+            paging = (dual_preflight_first_sample(paging, current) if len(samples) == 1
+                      else dual_paging_step(paging,current,prelaunch=True))
             require(current["affinity"] == samples[0]["affinity"] and current["cpu_limits"] == samples[0]["cpu_limits"]
                     and current["cpus"] == samples[0]["cpus"], "dual lane CPU capacity changed")
         require(len(samples)==25 and 119.9 <= samples[-1]["paging_after_at"]-samples[0]["observed_at"]
