@@ -67,7 +67,22 @@ swap-interval exception. Application OOM/kill event changes fail the run.
 These are conservative operational limits, not proof of daily performance
 or a hostile same-UID security boundary.
 
-Each adapter phase (describe, prepare, discover, gates, shard, verify) echoes
+The separately bound focused Mix inventory is authenticated from the durable
+consumer reservation before setup. Each focused command gets its own fresh
+checkout and exact owned disposable database on the first already reserved
+lane port, never a fifth concurrent database. After every focus phase the
+engine checks descendant drain, removes the exact Docker allocation, and
+proves its ID, name, labels, PG cgroup/PID and port absent before recording
+the exact focus artifact digest and proceeding. Only after every focused
+allocation is clean may it create the canonical fresh databases, whose
+identities and coverage never include those focus databases. Both the focused
+and canonical allocation histories remain subject to exact failure cleanup
+and archive/recovery. A failed or missing focus cleanup cannot launch the
+canonical run. The capacity adapter phase rechecks the consumer's total
+reservation (including a peer preparing before its engine) before focus
+workspace/database preparation and before canonical database creation.
+
+Each adapter phase (describe, prepare, capacity, focus, discover, gates, shard, verify) echoes
 the exact source, generation, seed, deep and closed execution profile:
 `name` (dual-four-dot or dual-four-shared), `lane`, `workers` (2 or 4 actual),
 `requested_workers` (2 or 4), `schedulers` (2), `ports` (exact fixed prefix),
