@@ -4950,6 +4950,8 @@ def execute_dual_focuses(state,evidence,row,run,workspace,inputs,paths,env,setti
                 "dual focused result does not bind the separate allocation")
         require(not list(tagged_processes(generation)) and not list(adopted_processes()),
                 "focused adapter left owned descendants before cleanup")
+        database_marker(allocation["id"],env,settings["role"],settings["database"],
+                        settings["marker"]+":"+allocation["identity"])
         # The final actual kernel/host observation must occur while the
         # owned DB is still alive, before cleanup_intent disables its
         # periodic scope checks. Fast final phases can otherwise miss a

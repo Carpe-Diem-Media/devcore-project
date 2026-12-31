@@ -477,11 +477,11 @@ class DualProfileTests(TestCase):
                                  "checkout":lambda origin,target,*_:target.mkdir(),
                                  "copy_cache":lambda *_args,**_kw:None,
                                  "create_database":create,"cleanup_allocation":cleanup,
-                                 "prove_dual_allocation_absence":absence,
+                                 "prove_dual_allocation_absence":absence,"database_marker":lambda *_:None,
                                  "tagged_processes":lambda *_:[],"adopted_processes":lambda:[],
                                  "docker_inventory":lambda *_:[],
                                  "available_ports":lambda *_:[55800,55801]}):
-                api["execute_dual_focuses"](root,evidence,row,root,work,inputs,[],{}, {},phase,lambda **_:None)
+                api["execute_dual_focuses"](root,evidence,row,root,work,inputs,[],{}, {"role":"mock","database":"mock","marker":"mock"},phase,lambda **_:None)
             self.assertEqual(events,[("capacity","before-focus-0"),("capacity","before-focus-db-0"),("create",0),("focus",0),("cleanup",0),("absence",0),
                                      ("capacity","before-focus-3"),("capacity","before-focus-db-3"),("create",3),("focus",3),("cleanup",3),("absence",3)])
             self.assertTrue(all(a["focus_clean"] and len(a["focus_receipt_sha256"])==64 for a in row["focus_allocations"]))
@@ -504,10 +504,10 @@ class DualProfileTests(TestCase):
                     "status":"passed","focus_index":0,"allocation":allocated["identity"]}
             with (patch.dict(api,{"dual_recheck":lambda *_:None,"checkout":lambda origin,target,*_:target.mkdir(),
                                   "copy_cache":lambda *_a,**_kw:None,"create_database":create,
-                                  "cleanup_allocation":lambda *_:False,"tagged_processes":lambda *_:[],
+                                  "cleanup_allocation":lambda *_:False,"database_marker":lambda *_:None,"tagged_processes":lambda *_:[],
                                   "adopted_processes":lambda:[]}),
                   self.assertRaisesRegex(ValueError,"focused allocation cleanup unresolved")):
-                api["execute_dual_focuses"](root,evidence,row,root,work,inputs,[],{}, {},phase,lambda **_:None)
+                api["execute_dual_focuses"](root,evidence,row,root,work,inputs,[],{}, {"role":"mock","database":"mock","marker":"mock"},phase,lambda **_:None)
             self.assertFalse(allocated["focus_clean"]);self.assertIsNone(allocated["focus_receipt_sha256"])
             self.assertTrue(all(a["creation"]=="not-submitted" for a in row["allocations"]))
 
@@ -534,12 +534,38 @@ class DualProfileTests(TestCase):
             observe=Mock(side_effect=[None,api["ExecutionLimit"]("late owned pressure")])
             with (patch.dict(api,{"dual_recheck":lambda *_:None,"checkout":lambda origin,target,*_:target.mkdir(),
                                   "copy_cache":lambda *_a,**_kw:None,"create_database":create,
-                                  "cleanup_allocation":cleanup,"tagged_processes":lambda *_:[],
+                                  "cleanup_allocation":cleanup,"database_marker":lambda *_:None,"tagged_processes":lambda *_:[],
                                   "adopted_processes":lambda:[]}),
                   self.assertRaisesRegex(api["ExecutionLimit"],"late owned pressure")):
-                api["execute_dual_focuses"](root,evidence,row,root,work,inputs,[],{}, {},phase,observe)
+                api["execute_dual_focuses"](root,evidence,row,root,work,inputs,[],{}, {"role":"mock","database":"mock","marker":"mock"},phase,observe)
             cleanup.assert_not_called()
             self.assertEqual(observe.call_count,2)
             self.assertFalse(allocation["focus_clean"])
             self.assertFalse(allocation.get("cleanup_intent",False))
             self.assertIsNone(allocation["focus_receipt_sha256"])
+
+    def test_focus_post_test_marker_mismatch_cannot_seal_or_start_canonical(self):
+        api=engine();row=row_for(api,"dot",2,2);row["state"]="preparing"
+        row["requested_focus_indices"]=[0]
+        api["bind_focus_inventory"](row,[0]);allocation=row["focus_allocations"][0]
+        with TemporaryDirectory() as tmp:
+            root=Path(tmp);work=root/"work";work.mkdir();inputs=work/"inputs";inputs.mkdir();evidence=root/"evidence";evidence.mkdir()
+            def create(*_):
+                allocation.update(id="a"*64,creation="verified",pg_scope={})
+                return {}
+            def phase(name,request,*_,**_options):
+                return {"status":"accepted"} if name=="capacity" else {
+                    "status":"passed","focus_index":0,"allocation":allocation["identity"]}
+            cleanup=Mock()
+            marker=Mock(side_effect=ValueError("owned role/marker changed"))
+            with (patch.dict(api,{"dual_recheck":lambda *_:None,"checkout":lambda origin,target,*_:target.mkdir(),
+                                  "copy_cache":lambda *_a,**_kw:None,"create_database":create,
+                                  "cleanup_allocation":cleanup,"database_marker":marker,
+                                  "tagged_processes":lambda *_:[],"adopted_processes":lambda:[]}),
+                  self.assertRaisesRegex(ValueError,"role/marker changed")):
+                api["execute_dual_focuses"](root,evidence,row,root,work,inputs,[],{},
+                                           {"role":"mock","database":"mock","marker":"mock"},phase,lambda **_:None)
+            marker.assert_called_once_with("a"*64,{},"mock","mock","mock:"+allocation["identity"])
+            cleanup.assert_not_called()
+            self.assertFalse(allocation["focus_clean"])
+            self.assertTrue(all(a["creation"]=="not-submitted" for a in row["allocations"]))
