@@ -35,11 +35,15 @@ def row_for(api, lane="dot", requested=4, count=0, *, generation=None, queued=1)
 
 
 def frame(api, available=25, cpus=24, credit=0, *, at=10.0, before_at=None,
-          swap=0, before_swap=None, pressure=None):
+          before_end_at=None, after_at=None, swap=0, before_swap=None, pressure=None):
+    before_at=at if before_at is None else before_at
+    before_end_at=before_at if before_end_at is None else before_end_at
+    after_at=at if after_at is None else after_at
     return dict(available=int(available*api["GIB"]), anon_credit=credit*api["GIB"], cpus=cpus,
                 affinity=list(range(cpus)), cpu_limits=[], load=2.0, disk_free=20*api["GIB"],
                 swap_out=swap, swap_before=swap if before_swap is None else before_swap,
-                observed_at=at, paging_before_at=at if before_at is None else before_at,
+                observed_at=at, paging_before_at=before_at, paging_before_end_at=before_end_at,
+                paging_after_at=after_at, paging_read_start=after_at,paging_read_end=at,
                 paging_pressure=pressure or [[0,0],[0,0]],
                 io={name:["some avg10=0.00","full avg10=0.00"] for name in ("memory","io")})
 
@@ -198,7 +202,7 @@ class DualProfileTests(TestCase):
             self.assertEqual(ports,[55800,55801])
             with self.assertRaisesRegex(ValueError,"expired"):
                 api["dual_admission_choice"](Path("/synthetic"),row,[row,peer],
-                                             dict(pressure_reference(api),observed_at=4.0))
+                                             dict(pressure_reference(api),observed_at=4.0,paging_after_at=4.0))
 
     def test_adapter_all_phases_reject_stale_or_type_coercion(self):
         api=engine(); row=row_for(api,"dot",4,2)

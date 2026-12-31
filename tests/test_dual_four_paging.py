@@ -14,9 +14,9 @@ class DualPagingTests(TestCase):
         self.mib=self.api["MIB"]
 
     def step(self, prior, at, swap=0, *, available=23, before_at=None, before_swap=None,
-             pressure=None, prelaunch=True):
+             before_end_at=None, after_at=None, pressure=None, prelaunch=True):
         measured=frame(self.api,available,at=at,swap=swap,before_at=before_at,
-                       before_swap=before_swap,pressure=pressure)
+                       before_end_at=before_end_at,after_at=after_at,before_swap=before_swap,pressure=pressure)
         return self.api["dual_paging_step"](prior,measured,prelaunch=prelaunch)
 
     def full_window(self,prefix,available=23,*,pressure_prefix=None,start=0.0,prior=None):
@@ -173,13 +173,13 @@ class DualPagingTests(TestCase):
     def test_exact_host_bracket_retains_both_counter_and_pressure_endpoints(self):
         api=self.api; row=row_for(api,"dot",2)
         scopes=[dict(scope=row["scope"],anon=2*api["GIB"])]*2
-        first=frame(api,23,swap=0);second=frame(api,23,swap=22*self.mib)
+        first=frame(api,23,at=.05,after_at=0,swap=0)
+        second=frame(api,23,at=.2,after_at=.15,swap=22*self.mib)
         first["io"]["io"][1]="full avg10=4.41"
         with (patch.dict(api,{"dual_owner_scope":Mock(side_effect=scopes),
                               "sample":Mock(side_effect=[first,second]),
                               "dual_parent_capacity":lambda *_:(None,None,[])}),
-              patch.object(api["os"],"sched_getaffinity",return_value=set(range(24))),
-              patch.object(api["time"],"monotonic",side_effect=[0.0,.2])):
+              patch.object(api["os"],"sched_getaffinity",return_value=set(range(24)))):
             bracket=api["dual_host_frame"](Path("/synthetic"),row)
         self.assertEqual(bracket["swap_before"],0)
         self.assertEqual(bracket["swap_out"],22*self.mib)
@@ -199,8 +199,9 @@ class DualPagingTests(TestCase):
         with TemporaryDirectory() as tmp:
             p=Path(tmp);evidence=p/"evidence";evidence.mkdir()
             registry={row["generation"]:(p,row)}
-            with patch.dict(api,{"archive_live_registry":lambda *_:registry,
-                                 "owner_alive":lambda *_:True,"dual_host_frame":lambda *_:measured}):
+            with (patch.dict(api,{"archive_live_registry":lambda *_:registry,
+                                 "owner_alive":lambda *_:True,"dual_host_frame":lambda *_:measured}),
+                  patch.object(api["time"],"monotonic",side_effect=lambda:measured["observed_at"])):
                 api["dual_recheck"](p,evidence,row,"post-describe",observer)
                 proof=api["read"](evidence/"exact-profile-post-describe.json")
                 self.assertTrue(proof["accepted"])
@@ -208,6 +209,7 @@ class DualPagingTests(TestCase):
                 self.assertEqual(proof["paging"]["last"],24*self.mib)
                 measured["swap_out"]=64*self.mib;measured["observed_at"]=11
                 measured["swap_before"]=24*self.mib;measured["paging_before_at"]=10.9
+                measured["paging_before_end_at"]=10.9;measured["paging_after_at"]=11
                 with self.assertRaisesRegex(ValueError,"whole-operation cumulative"):
                     api["dual_recheck"](p,evidence,row,"before-databases",observer)
                 self.assertFalse(api["read"](evidence/"exact-profile-before-databases.json")["accepted"])
@@ -234,3 +236,53 @@ class DualPagingTests(TestCase):
             api["validate_exact_allocations"](row)
         row.update(state="failed",cleanup="clean")
         api["validate_exact_allocations"](row)
+
+    def test_delayed_actual_counter_read_cannot_understate_positive_gap(self):
+        w=self.step(None,.3,before_at=0,before_end_at=.1,after_at=.2)
+        self.assertEqual(w["last_at"],.2)
+        self.assertEqual(w["last_at_end"],.3)
+        # A false end-to-start gap is only 5.6s; the conservative prior
+        # earliest to current latest actual read span exceeds six seconds.
+        with self.assertRaisesRegex(ValueError,"unknown observation gap"):
+            self.step(w,6.5,self.mib,before_at=5.9,before_end_at=6.4,
+                      after_at=6.4,before_swap=self.mib)
+
+    def test_failed_atomic_and_execution_baseline_points_retain_actual_observation(self):
+        api=self.api;row=row_for(api,"dot",2)
+        reference=self.full_window([0,22*self.mib])
+        actual=frame(api,23,at=121,swap=50*self.mib,before_at=120.9,before_swap=22*self.mib)
+        with TemporaryDirectory() as tmp:
+            p=Path(tmp);run=p/f"run-{row['generation']}";run.mkdir(mode=0o700)
+            api["row_state"](run,row,"waiting")
+            with (patch.dict(api,{"owner_alive":lambda *_:True,"dual_host_frame":lambda *_:actual,
+                                  "available_ports":lambda reserved,pool:list(pool)}),
+                  patch.object(api["time"],"monotonic",return_value=121.0)):
+                with self.assertRaisesRegex(ValueError,"relative cumulative"):
+                    api["admit_dual"](p,run,row,2,125,reference)
+            point=api["read"](run/"exact-profile-admission-points.json")["points"][0]
+            self.assertFalse(point["accepted"])
+            self.assertEqual(point["current"]["swap_out"],50*self.mib)
+            self.assertEqual(point["paging_before"]["origin"],0)
+            self.assertIn("relative cumulative",point["reason"])
+            self.assertFalse(row["allocations"])
+            admitted=row_for(api,"dot",2,2)
+            admitted["admission"]["paging"]=reference["paging"]
+            with (patch.dict(api,{"dual_host_frame":lambda *a,**k:actual}),
+                  patch.object(api["time"],"monotonic",return_value=121.0),
+                  self.assertRaisesRegex(ValueError,"relative cumulative")):
+                api["execution_guard"](p,admitted["generation"],100,admitted,
+                                        first_point_path=run/"execution-baseline.json")
+            point=api["read"](run/"execution-baseline.json")
+            self.assertFalse(point["accepted"])
+            self.assertEqual(point["current"]["swap_out"],50*self.mib)
+            self.assertEqual(point["paging_before"]["origin"],0)
+            self.assertIn("relative cumulative",point["reason"])
+
+    def test_actual_nonzero_anchor_read_valid_impossible_partial_overlap_invalid(self):
+        w=self.step(None,5.2,before_at=0,before_end_at=.1,after_at=5)
+        self.assertEqual(w["interval_at"],w["last_at"])
+        self.assertEqual(w["interval_at_end"],w["last_at_end"])
+        self.api["validate_dual_paging"](w)
+        forged=dict(w,last_at=5.1)
+        with self.assertRaisesRegex(ValueError,"invalid bound"):
+            self.api["validate_dual_paging"](forged)

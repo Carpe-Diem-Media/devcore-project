@@ -70,7 +70,13 @@ mandatory authenticated, page-aligned `swap_witness` bound to its exact
 existing owner/lease/source and live lock/launch. The engine retains it as
 `consumer_swap_witness` in the exact generation and never starts a new
 counter origin. Both endpoints of actual host samples are retained, including
-monotonic timestamps, uncredited effective available memory and pressure.
+monotonic lower/upper bounds immediately around each actual host counter
+read, uncredited effective available memory and pressure. Positive interval
+and gap limits use the conservative time bounds, not a whole-frame endpoint
+that could hide a delayed counter read. Rejected sampled admission polls
+and the first actual execution baseline retain their sanitized exact point
+and prior witness rather than accepting or silently retrying an incomplete
+observation.
 For the entire prelaunch chain (outer work, complete engine window, fresh
 atomic admission and first execution baseline), a positive global change
 requires every relevant endpoint healthy, at least 15 GiB uncredited
