@@ -3760,7 +3760,7 @@ def known_container_process(pid, proc=Path("/proc")):
     return [BOOT,pid,fields[19]]
 
 
-def dual_pg_scope(allocation, info=None, *, proc=Path("/proc"), root=DUAL_CGROUP):
+def dual_pg_scope(allocation, info=None, *, proc=Path("/proc"), root=DUAL_CGROUP, identity_only=False):
     cid=allocation["id"]
     prior=allocation.get("pg_scope")
     if info is not None:
@@ -3768,9 +3768,10 @@ def dual_pg_scope(allocation, info=None, *, proc=Path("/proc"), root=DUAL_CGROUP
                 and info.get("State",{}).get("Running") is True,"dual PostgreSQL runtime identity differs")
         pid=info["State"]["Pid"]
         host=info.get("HostConfig",{})
-        require(host.get("Memory")==DUAL_PG_MEMORY and host.get("MemorySwap")==DUAL_PG_MEMORY
-                and host.get("NanoCpus")==DUAL_PG_CPU_MILLI*1_000_000,
-                "configured dual PostgreSQL hard caps differ")
+        if not identity_only:
+            require(host.get("Memory")==DUAL_PG_MEMORY and host.get("MemorySwap")==DUAL_PG_MEMORY
+                    and host.get("NanoCpus")==DUAL_PG_CPU_MILLI*1_000_000,
+                    "configured dual PostgreSQL hard caps differ")
     else:
         require(isinstance(prior,dict),"dual PostgreSQL kernel custody missing")
         pid=prior["owner"][1]
@@ -3785,28 +3786,33 @@ def dual_pg_scope(allocation, info=None, *, proc=Path("/proc"), root=DUAL_CGROUP
     relative=str(Path(*parts[:indexes[0]+1]))
     leaf=dual_cgroup_path(relative,root)
     metadata=leaf.stat()
-    quota,period=(leaf/"cpu.max").read_text().split()
-    require(quota.isdecimal() and period.isdecimal() and int(period)>0
-            and int(quota)*1000==DUAL_PG_CPU_MILLI*int(period)
-            and int((leaf/"memory.max").read_text())==DUAL_PG_MEMORY
-            and int((leaf/"memory.swap.max").read_text())==0
-            and int((leaf/"memory.swap.current").read_text())==0,
-            "actual dual PostgreSQL kernel hard caps differ")
+    if not identity_only:
+        quota,period=(leaf/"cpu.max").read_text().split()
+        require(quota.isdecimal() and period.isdecimal() and int(period)>0
+                and int(quota)*1000==DUAL_PG_CPU_MILLI*int(period)
+                and int((leaf/"memory.max").read_text())==DUAL_PG_MEMORY
+                and int((leaf/"memory.swap.max").read_text())==0
+                and int((leaf/"memory.swap.current").read_text())==0,
+                "actual dual PostgreSQL kernel hard caps differ")
     events=dict(line.split() for line in (leaf/"memory.events").read_text().splitlines())
     actual={"owner":owner,"relative":relative,"device":metadata.st_dev,"inode":metadata.st_ino,
             "oom":int(events["oom"]),"oom_kill":int(events["oom_kill"])}
-    require(actual["oom"]==0 and actual["oom_kill"]==0 and (prior is None or actual==prior)
-            and known_container_process(pid,proc)==owner
+    require((identity_only or (actual["oom"]==0 and actual["oom_kill"]==0))
+            and (prior is None or actual==prior) and known_container_process(pid,proc)==owner
             and (proc/str(pid)/"cgroup").read_text().splitlines()==lines
             and os.path.samestat(metadata,leaf.stat()),"dual PostgreSQL cgroup identity or OOM state changed")
     return actual
 
 
-def require_dual_pg_absence(allocation, *, proc=Path("/proc"), root=DUAL_CGROUP):
+def require_dual_pg_absence(allocation, *, owner_boot=None, proc=Path("/proc"), root=DUAL_CGROUP):
     pg=allocation.get("pg_scope")
     if pg is None:
-        # Never submitted or unknown create reconciled using exact physical
-        # ID/name/label/port; no invented kernel identity.
+        # A durable start-intent is written before Docker start. A potentially
+        # started DB with missing exact kernel identity is not proven drained
+        # in the same boot even if its Docker ID was removed.
+        require(not allocation.get("start_intent",False) or
+                (isinstance(owner_boot,str) and owner_boot!=BOOT),
+                "dual PostgreSQL start intent lacks exact kernel drain evidence")
         return
     cid=allocation["id"]
     require(isinstance(pg,dict) and set(pg)=={"owner","relative","device","inode","oom","oom_kill"}
@@ -3876,14 +3882,25 @@ def create_database(row, allocation, settings, run, env, observe):
                 "actual dual PostgreSQL hard resource limits differ")
     allocation["creation"] = "verified"
     save(run / "state.json", row)
-    command((*DOCKER, "start", container), env=env, timeout=30)
-    require(command((*DOCKER, "port", container, "5432/tcp"), env=env) ==
-            f"127.0.0.1:{allocation['port']}", "Docker bound an unexpected endpoint")
+    def start_not_submitted():
+        if is_dual(row):
+            allocation["start_intent"]=False
+            save(run/"state.json",row)
     if is_dual(row):
+        allocation["start_intent"]=True
+        save(run/"state.json",row)
+        command((*DOCKER, "start", container), env=env, timeout=30,on_not_started=start_not_submitted)
         running=container_info(container,env)
         verify_ownership(running,row["generation"],allocation,exact_name=True)
-        allocation["pg_scope"]=dual_pg_scope(allocation,running)
+        # Retain exact physical identity even if later hard-cap verification
+        # fails; if identity itself cannot be read the start intent survives.
+        allocation["pg_scope"]=dual_pg_scope(allocation,running,identity_only=True)
         save(run/"state.json",row)
+        dual_pg_scope(allocation,running)
+    else:
+        command((*DOCKER, "start", container), env=env, timeout=30)
+    require(command((*DOCKER, "port", container, "5432/tcp"), env=env) ==
+            f"127.0.0.1:{allocation['port']}", "Docker bound an unexpected endpoint")
     for _ in range(60):
         observe()
         ready = command((*DOCKER, "exec", container, "pg_isready", "-h", "127.0.0.1", "-q"),
@@ -3986,7 +4003,7 @@ def cleanup(row, run, deadline=None):
                     and not docker_inventory(f"name=^/{allocation['name']}$",env,remaining())
                     and not owned_containers(allocation,env,remaining()),
                     "dual generation allocation still present")
-            require_dual_pg_absence(allocation)
+            require_dual_pg_absence(allocation,owner_boot=row['owner'][0])
         ports=available_ports(set(),profile_ports(row))
         require(not docker_inventory(f"label={LABEL}={generation}",env,remaining())
                 and all(a["port"] in ports for a in row["allocations"]),
@@ -4375,7 +4392,7 @@ def require_exact_physical_absence(run, row, env):
             "exact profile still owns execution resources")
     for allocation in row["allocations"]:
         if is_dual(row):
-            require_dual_pg_absence(allocation)
+            require_dual_pg_absence(allocation,owner_boot=row['owner'][0])
         identifier = allocation["id"]
         unsubmitted = allocation["creation"] == "not-submitted" and identifier is None and row["state"] != "completed"
         require((allocation["creation"] == "absent" or unsubmitted)

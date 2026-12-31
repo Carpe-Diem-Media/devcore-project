@@ -410,3 +410,12 @@ class DualProfileTests(TestCase):
                 api["require_dual_pg_absence"](allocation,proc=proc,root=root)
             (proc/"99"/"stat").write_text("99 (postgres) "+" ".join(["S"]+["0"]*18+["124"]))
             api["require_dual_pg_absence"](allocation,proc=proc,root=root)
+
+    def test_unknown_start_after_accepted_create_cannot_claim_same_boot_cleanup(self):
+        api=engine();row=row_for(api,"dot",2,2);allocation=row["allocations"][0]
+        allocation["start_intent"]=True
+        with self.assertRaisesRegex(ValueError,"start intent lacks exact kernel drain"):
+            api["require_dual_pg_absence"](allocation,owner_boot=api["BOOT"])
+        api["require_dual_pg_absence"](allocation,owner_boot="earlier-boot")
+        allocation["start_intent"]=False
+        api["require_dual_pg_absence"](allocation,owner_boot=api["BOOT"])
