@@ -20,7 +20,7 @@ def row_for(api, lane="dot", requested=4, count=0, *, generation=None, queued=1)
                 checkout="/synthetic/" + lane, queued=queued, profile=profile, lane=lane,
                 lane_lease=lease, requested_workers=requested, seed=17, deep=False, schedulers=2,
                 source={"head": "c"*40, "tree": "f"*40},consumer_mode="7"*32,
-                engine_pin={"version":"1.5.1","release":"8"*40,"sha256":"9"*64},
+                engine_pin={"version":"1.5.2","release":"8"*40,"sha256":"9"*64},
                 requested_focus_indices=[],
                 consumer_swap_witness=api["dual_paging_step"](None,frame(api,at=0),prelaunch=True),
                 state="running" if count else "waiting", cleanup="pending",
@@ -334,7 +334,7 @@ class DualProfileTests(TestCase):
             path=home/".local/bin/devcore-project";path.parent.mkdir(parents=True)
             path.write_bytes(b"synthetic exact executable")
             path.chmod(0o755)
-            pin={"version":"1.5.1","release":"a"*40,"sha256":hashlib.sha256(path.read_bytes()).hexdigest()}
+            pin={"version":"1.5.2","release":"a"*40,"sha256":hashlib.sha256(path.read_bytes()).hexdigest()}
             mode={"schema":2,"kind":"newyou-dual-four-v1","phase":"active","mode":"a"*32,"pin":pin,
                   "common_identity":[common.stat().st_dev,common.stat().st_ino]}
             owner=["boot",999999,"42"];row["owner"]=["boot",os.getpid(),"27"]
@@ -356,6 +356,11 @@ class DualProfileTests(TestCase):
                 self.assertEqual(api["require_dual_consumer"](row,args),{"mode":mode["mode"],"engine_pin":pin,"requested_focus_indices":[],
                     "consumer_swap_witness":row["consumer_swap_witness"]})
                 self.assertEqual(locks.call_count,4)
+                for old_version in ("1.5.0", "1.5.1"):
+                    api["save"](root/"full-lease.json",dict(mode,pin=dict(pin,version=old_version)))
+                    with self.assertRaisesRegex(ValueError,"engine pin invalid"):
+                        api["require_dual_consumer"](row,args)
+                api["save"](root/"full-lease.json",mode)
                 for bad in (dict(record,lease="b"*32),dict(record,mode="b"*32),dict(record,schema=1),
                             dict(record,swap_witness=None),dict(record,swap_witness=dict(record["swap_witness"],origin=1)),
                             dict(record,swap_witness=dict(record["swap_witness"],page_size_bytes=1)),

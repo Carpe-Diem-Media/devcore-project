@@ -333,6 +333,74 @@ class DualPagingTests(TestCase):
         row.update(state="failed",cleanup="clean")
         api["validate_exact_allocations"](row)
 
+    def test_prior_151_records_require_clean_terminal_and_the_original_paging_witness(self):
+        api=self.api
+        for historical in ("1.5.0","1.5.1"):
+            row=row_for(api,"shared",2,0)
+            row["engine_pin"]["version"]=historical
+            if historical=="1.5.0":row.pop("consumer_swap_witness")
+            for state in ("planned","waiting","admitted","preparing","running","verifying"):
+                with self.subTest(version=historical,state=state),self.assertRaisesRegex(ValueError,"release pin"):
+                    api["validate_exact_allocations"](dict(row,state=state,cleanup="pending"))
+            for state in ("failed","cancelled","incomplete"):
+                with self.subTest(version=historical,state=state):
+                    api["validate_exact_allocations"](dict(row,state=state,cleanup="clean"))
+                    with self.assertRaisesRegex(ValueError,"release pin"):
+                        api["validate_exact_allocations"](dict(row,state=state,cleanup="quarantined"))
+            # Completed historical records retain their exact focus and PG custody shape.
+            complete=row_for(api,"shared",2,2)
+            complete["engine_pin"]["version"]=historical
+            if historical=="1.5.0":complete.pop("consumer_swap_witness")
+            complete.update(state="completed",cleanup="clean",focus_indices=[],focus_allocations=[])
+            for i,a in enumerate(complete["allocations"]):
+                cid=str(i+1)*64
+                a.update(id=cid,creation="absent",pg_scope=dict(owner=["old-boot",100+i,"2"],
+                    relative="/system.slice/docker-"+cid+".scope",device=1,inode=i+2,oom=0,oom_kill=0))
+            api["validate_exact_allocations"](complete)
+            complete["allocations"][0]["pg_scope"]["oom_kill"]=1
+            with self.assertRaisesRegex(ValueError,"kernel/cleanup"):
+                api["validate_exact_allocations"](complete)
+        row=row_for(api,"shared",2,0)
+        row["engine_pin"]["version"]="1.5.1"
+        row.update(state="failed",cleanup="clean")
+        for invalid in (None,dict(row["consumer_swap_witness"],page_size_bytes=1),
+                        dict(row["consumer_swap_witness"],origin=1)):
+            with self.subTest(witness=invalid),self.assertRaisesRegex(ValueError,"paging"):
+                api["validate_exact_allocations"](dict(row,consumer_swap_witness=invalid))
+        for unknown in ("1.4.1","1.5.3","1.5.0x"):
+            with self.subTest(version=unknown),self.assertRaisesRegex(ValueError,"release pin"):
+                api["validate_exact_allocations"](dict(row,engine_pin=dict(row["engine_pin"],version=unknown)))
+
+    def test_archive_preserves_old_and_current_dual_clean_bytes_without_accepting_quarantine(self):
+        api=self.api
+        with TemporaryDirectory() as tmp:
+            state=Path(tmp); prior=row_for(api,"shared",2,0);current=row_for(api,"dot",4,0)
+            prior["engine_pin"]["version"]="1.5.1"
+            prior.update(state="failed",cleanup="quarantined");current.update(state="failed",cleanup="clean")
+            old=state/("run-"+prior["generation"]);new=state/("run-"+current["generation"])
+            for path,row in ((old,prior),(new,current)):
+                path.mkdir(mode=0o700);api["save"](path/"state.json",row)
+            api["mark_profile_records"](state)
+            scope=Mock();inventory=Mock(return_value=[])
+            with patch.dict(api,{"owner_alive":lambda *_:False,"tagged_processes":lambda *_:[],
+                                "require_dual_scope_absent":scope,"docker_inventory":inventory}):
+                with self.assertRaisesRegex(ValueError,"release pin"):
+                    api["archive_clean_profiles"](state)
+                self.assertTrue(old.exists());self.assertTrue(new.exists())
+                self.assertTrue((state/api["PROFILE_MARKER"]).exists())
+                scope.assert_not_called();inventory.assert_not_called()
+                prior["cleanup"]="clean";api["save"](old/"state.json",prior)
+                stored={path.name:(path/"state.json").read_bytes() for path in (old,new)}
+                self.assertEqual(api["archive_clean_profiles"](state),2)
+                self.assertFalse((state/api["PROFILE_MARKER"]).exists())
+                self.assertGreaterEqual(scope.call_count,4);self.assertGreaterEqual(inventory.call_count,4)
+                for path in (old,new):
+                    archived=state/api["PROFILE_ARCHIVE"]/path.name
+                    self.assertFalse(path.exists())
+                    self.assertEqual((archived/"state.json").read_bytes(),stored[path.name])
+                    self.assertEqual(api["profile_archive_manifest"](archived),
+                                     api["read"](archived.parent/(archived.name+".manifest.json")))
+
     def test_delayed_actual_counter_read_cannot_understate_positive_gap(self):
         w=self.step(None,.3,before_at=0,before_end_at=.1,after_at=.2)
         self.assertEqual(w["last_at"],.2)

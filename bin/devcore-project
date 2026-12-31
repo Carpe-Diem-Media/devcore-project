@@ -3,7 +3,7 @@ set -euo pipefail
 set +x
 umask 077
 
-VERSION="1.5.1"
+VERSION="1.5.2"
 PROGRAM="devcore-project"
 
 CENTRAL_DIR="${DEVCORE_CONFIG_DIR:-$HOME/.config/dev-core}"
@@ -2719,7 +2719,7 @@ DUAL_PG_CPU_MILLI = 400
 DUAL_HOST_MEMORY = 8 * GIB
 DUAL_HOST_CPU_MILLI = 4000
 DUAL_MIN_DISK = 15 * GIB
-DUAL_ENGINE_VERSION = "1.5.1"
+DUAL_ENGINE_VERSION = "1.5.2"
 DUAL_PAGING_HIGH = 15 * GIB
 DUAL_PAGING_PRELAUNCH_MAX = 48 * MIB
 DUAL_PAGING_DIVISOR = 500
@@ -3786,12 +3786,14 @@ def validate_exact_allocations(row):
         require(isinstance(row.get("consumer_mode"),str) and re.fullmatch(r"[0-9a-f]{32}",row["consumer_mode"])
                 and isinstance(pin,dict) and set(pin)=={"version","release","sha256"}
                 and (pin["version"]==DUAL_ENGINE_VERSION or
-                     (pin["version"]=="1.5.0" and row.get("state") in ("failed","cancelled","completed","incomplete")
+                     (pin["version"] in ("1.5.0", "1.5.1") and row.get("state") in ("failed","cancelled","completed","incomplete")
                       and row.get("cleanup")=="clean"))
                 and isinstance(pin["release"],str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}",pin["release"])
                 and isinstance(pin["sha256"],str) and re.fullmatch(r"[0-9a-f]{64}",pin["sha256"]),
                 "dual canonical record lacks exact consumer mode and release pin")
-        if pin["version"]==DUAL_ENGINE_VERSION:
+        if pin["version"] in ("1.5.1", DUAL_ENGINE_VERSION):
+            # Historical v1.5.1 already required the original paging witness.
+            # Never admit a malformed old record merely because it is terminal.
             consumer_paging=validate_dual_paging(row.get("consumer_swap_witness"),aligned=True)
             require_dual_prelaunch_budget(consumer_paging)
         counts = (0, 2, 4) if row["requested_workers"] == 4 else (0, 2)

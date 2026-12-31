@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.5.2, private source candidate (WELL-586)
+
+- Align a quiet, fully measured first dual engine preflight observation with
+  its real endpoint, without losing the consumer's cumulative paging origin,
+  historical minimum, or positive streak. Pending/new positive intervals,
+  genuine observation gaps, complete 120-second cadence and all resource,
+  ownership and cleanup limits remain strict.
+- Require a new exact compatible consumer pin and version-bound receipt
+  replay. Read v1.5.0 and v1.5.1 exact dual records only when terminal and
+  marked clean, preserving the mandatory v1.5.1 paging witness and all fresh
+  physical archive checks. No old active or quarantined record is eligible;
+  this is source-only, not a release, installation or activation.
+
 ## 1.5.1, private source candidate (WELL-586)
 
 - Permit tightly bounded, isolated global paging during dual-four
