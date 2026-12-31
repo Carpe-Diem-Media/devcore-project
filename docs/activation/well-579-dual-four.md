@@ -1,6 +1,6 @@
 # WELL-579: coordinated dual-four verification (private source candidate)
 
-This proposed DevCore 1.5.0 engine is not an installation, activation, or
+This proposed DevCore 1.5.1 successor engine is not an installation, activation, or
 qualification of simultaneous NewYou verification. It requires the separately
 reviewed NewYou consumer's generation-bound two-lane lease, atomic migration
 barrier, and bounded whole-operation application scope. Existing T3 runs and
@@ -59,13 +59,56 @@ Only resident anonymous memory observed in the same exact disjoint application
 scopes at both ends of the sample may be credited back against remaining
 headroom. No guessed PostgreSQL/page-cache credit, overlapping scope, stale
 affinity, or arbitrary environment claim is accepted. The host reserve remains
-an uncredited hard floor. Initial observation spans a complete bounded 25-sample, 120-second cadence; reservation,
-pre-execution, post-describe and pre-database checks read actual pressure and
-aggregate capacity. During execution the hard/cumulative swap and pressure
-guards remain, with a conservative high-headroom condition for the early
-swap-interval exception. Application OOM/kill event changes fail the run.
-These are conservative operational limits, not proof of daily performance
-or a hostile same-UID security boundary.
+an uncredited hard floor. Initial observation spans a complete bounded
+25-sample, 120-second cadence (4.5–6 seconds between samples, 119.9–125
+seconds total); reservation, pre-execution, post-describe and pre-database
+checks read actual pressure and aggregate capacity.
+
+WELL-586 qualifies a dual-only paging exception, not a new allocation or
+runtime limit. The compatible active consumer lane record schema 2 carries a
+mandatory authenticated, page-aligned `swap_witness` bound to its exact
+existing owner/lease/source and live lock/launch. The engine retains it as
+`consumer_swap_witness` in the exact generation and never starts a new
+counter origin. Both endpoints of actual host samples are retained, including
+monotonic lower/upper bounds immediately around each actual host counter
+read, uncredited effective available memory and pressure. Positive interval
+and gap limits use the conservative time bounds, not a whole-frame endpoint
+that could hide a delayed counter read. Rejected sampled admission polls
+and the first actual execution baseline retain their sanitized exact point
+and prior witness rather than accepting or silently retrying an incomplete
+observation.
+For the entire prelaunch chain (outer work, complete engine window, fresh
+atomic admission and first execution baseline), a positive global change
+requires every relevant endpoint healthy, at least 15 GiB uncredited
+effective headroom, and cumulative bytes at most the smaller of 48 MiB and
+0.2% of the minimum observed effective available memory. The zero-paging
+route remains available when existing capacity is otherwise sufficient.
+The existing hard memory/CPU/disk/pressure floors, no anonymous-credit
+substitution for high headroom, per-scope no-swap and OOM checks remain.
+
+No backwards counter/clock, positive unknown gap, or three consecutive
+actual positive bounded intervals are allowed before work. A forced phase
+point cannot silently reset a real interval. Isolated measured background
+paging at a fresh, healthy phase point may be counted rather than treated
+as failure solely because its global counter changed. Once controlled
+preparation starts, a quiet lower-headroom observation does not retroactively
+invalidate earlier qualified paging; no new setup paging is accepted outside
+both healthy high-headroom endpoints or across an unobserved positive gap.
+The engine retains the original origin through setup and the existing strict
+cumulative runtime limit of less than 64 MiB; no separate runtime allowance
+is granted. Existing sustained runtime pressure, early swap exception, hard
+8 GiB uncredited reserve, application and PostgreSQL cgroup/OOM/identity
+guards remain. No global page-out is attributed to a particular workload by
+these counters.
+
+The two incomplete historical v1.5.0 observations (3.84 MiB at 10 seconds,
+26.94 MiB at 15 seconds with more than 22 GiB available) were actual deferrals,
+never completed observation windows or runtime passes. Synthetic full-window
+extensions exercise the successor predicate, not the missing historical data.
+The compatible reviewed 1.5.1 consumer, release/installation, actual
+independent overlap and cleanup are still separate gates. These are
+conservative operational limits, not proof of daily performance or a
+hostile same-UID security boundary.
 
 The separately bound focused Mix inventory is authenticated from the durable
 consumer reservation before setup. Each focused command gets its own fresh
